@@ -466,6 +466,44 @@ test("partial hint replay keeps prior task text but never reuses guidance for a 
   }
 });
 
+test("tool metadata follows its result without moving actual developer constraints",()=>{
+  const api=load();
+  const block=text=>({type:"input_text",text});
+  const dev=(...texts)=>({type:"message",role:"developer",content:texts.map(block)});
+  const note="<image_resize_notice>\nImage 1 of 1 in the preceding tool output was resized from 2048x4096 to 1024x2048 pixels.\n</image_resize_notice>";
+  const status="<command_sessions>running 123 (in use)</command_sessions>";
+  const rule="Do not modify any files.";
+  const run=input=>api.prepareRequest(make(input,"tool-meta")).body;
+  const start=[user("Inspect the result")];
+  const before=run(start);
+  for (const [name,kind] of [["view_image","input_image"],["mcp__test__capture","image_url"]]) {
+    const tool=pair("screen",name,{},"");
+    tool[1].output=[block("preview"),{type:kind,image_url:"data:image/png;base64,AAAA"}];
+    const input=[...start,...tool,dev(note,status)];
+    const after=run(input);
+    assert.equal(after.instructions,before.instructions);
+    assert.deepEqual(after.tools,before.tools);
+    assert.deepEqual(after.input.slice(0,before.input.length),before.input);
+    const result=after.input.find(x=>x.type==="function_call_output");
+    for (const text of [note,status]) assert.ok(result.output[0].text.includes(text));
+    assert.equal(after.input.at(-1).content.at(-1).type,"input_image");
+    const next=run([...input,...pair("check","exec_command",{},"ok")]);
+    assert.deepEqual(next.input.slice(0,after.input.length),after.input);
+    const mixed=run([...start,...tool,dev(note,rule)]);
+    assert.ok(mixed.instructions.includes(rule));
+    assert.ok(!mixed.instructions.includes(note));
+    assert.ok(run([...start,...tool,dev(note+"\n"+rule)]).instructions.includes(rule));
+    assert.ok(run([...start,...tool,{role:"system",content:note}]).instructions.includes(note));
+    assert.ok(run([...start,...tool,dev("<policy_notice>"+rule+"</policy_notice>")]).instructions.includes(rule));
+    const localized="<image_resize_notice>Размер изменён с 900 × 2400 до 450 × 1200.</image_resize_notice>";
+    const translated=run([...start,...tool,dev(localized)]);
+    assert.equal(translated.instructions,before.instructions);
+    assert.ok(translated.input.find(x=>x.type==="function_call_output").output[0].text.includes(localized));
+  }
+  assert.ok(run([...start,dev(note)]).instructions.includes(note));
+  assert.ok(run([...start,...pair("t","exec_command",{},"ok"),dev(note)]).instructions.includes(note));
+});
+
 test("retry guidance stays on the wire only with its matching branch, tool call and result",()=>{
   const api=load();
   const wire=(input,thread="test")=>api.retryWireBody({input},make(input,thread));

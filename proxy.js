@@ -3541,7 +3541,22 @@ function isCommandSessionStatus(text) {
   if (!tag) return false;
   const status = tag[1].trim();
   return status === "none" || status.split("|").every(part =>
-    /^(?:running|exited;\s*poll to collect)\s+\d+(?:(?:\s*,\s*|\s+)\d+)*$/.test(part.trim()));
+    /^(?:running|exited;\s*poll to collect)\s+\d+(?: \(in use\))?(?:(?:\s*,\s*|\s+)\d+(?: \(in use\))?)*$/.test(part.trim()));
+}
+
+function splitToolMetadata(content, result) {
+  const output = result?.output;
+  const parts = Array.isArray(content) ? content : [content];
+  const notes = [], rules = [];
+  const hasImages = Array.isArray(output) && output.some(part => part?.type === "input_image" || part?.type === "image_url" || part?.image_url);
+  for (const part of parts) {
+    const text = messageContentText([part]).trim();
+    const imageNotice = hasImages && /^<image_resize_notice>[^<>]+<\/image_resize_notice>$/.test(text) &&
+      (text.match(/\d+\s*[x×]\s*\d+/gi)?.length || 0) >= 2;
+    if (imageNotice || isCommandSessionStatus(text)) notes.push(text);
+    else rules.push(part);
+  }
+  return { notes, rules };
 }
 
 function normalizeInstructionMessages(body) {
@@ -3572,23 +3587,25 @@ function normalizeInstructionMessages(body) {
     const role = item && typeof item === "object" && typeof item.role === "string"
       ? item.role.toLowerCase()
       : "";
-    const text = messageContentText(item?.content);
+    let text = messageContentText(item?.content);
 
-    if (role === "developer" && isCommandSessionStatus(text)) {
+    if (role === "developer") {
       const last = kept.at(-1);
-      if (last?.type === "function_call_output" || last?.type === "custom_tool_call_output") {
-        const status = "\n\n" + text.trim();
-        if (typeof last.output === "string") {
-          kept[kept.length - 1] = { ...last, output: last.output + status };
-          continue;
+      const result = last?.type === "function_call_output" || last?.type === "custom_tool_call_output";
+      if (result && (typeof last.output === "string" || Array.isArray(last.output))) {
+        const { notes, rules } = splitToolMetadata(item.content, last);
+        if (notes.length) {
+          const status = "\n\n" + notes.join("\n\n");
+          const output = typeof last.output === "string" ? last.output + status :
+            [...last.output, { type: "input_text", text: status }];
+          kept[kept.length - 1] = { ...last, output };
+          if (!rules.length) continue;
+          text = messageContentText(rules);
         }
-        if (Array.isArray(last.output)) {
-          kept[kept.length - 1] = { ...last, output: [...last.output, { type: "input_text", text: status }] };
-          continue;
-        }
+      } else if (isCommandSessionStatus(text)) {
+        kept.push(item);
+        continue;
       }
-      kept.push(item);
-      continue;
     }
 
     if (role === "system" || role === "developer" || (role === "user" && isAgentsInstructionEnvelope(text))) {
