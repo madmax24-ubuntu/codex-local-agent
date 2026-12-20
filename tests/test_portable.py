@@ -12,7 +12,7 @@ class PortableTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.home = Path(temp.name) / "Portable Agent" / "codex-home"
+        self.home = Path(temp.name).resolve() / "Portable Agent" / "codex-home"
         self.enterContext(patch.object(p, "HOME", self.home))
         self.enterContext(patch.dict(os.environ, {"HOME": temp.name, "USERPROFILE": temp.name,
                                                "CLA_LANGUAGE": "Russian", "CLA_CONFIGURE": "0",
