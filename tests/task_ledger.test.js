@@ -466,6 +466,68 @@ test("partial hint replay keeps prior task text but never reuses guidance for a 
   }
 });
 
+test("resume, tools and new turns extend prior prompts without rewriting the task",()=>{
+  const api=load();
+  const stop=user("<turn_aborted>\nThe user interrupted the previous turn on purpose.\n</turn_aborted>");
+  const status={role:"developer",content:"<command_sessions>none</command_sessions>"};
+  const start=[user("Implement A, verify B"),...pair("a","exec_command",{cmd:"check A"},"done"),stop,status];
+  const ask={type:"function",name:"request_user_input",description:"Ask a question",parameters:{type:"object",properties:{}}};
+  const render=(input,thread="resume",note="",choice)=>{
+    const raw={...make(input,thread),tools:[...tools,ask],tool_choice:choice};
+    const p=api.prepareRequest(raw);
+    const finish=api.captureTurnSuffixes(p.body,raw);
+    const ref=p.body.input.findLast(x=>x.role==="user" && !JSON.stringify(x.content).includes("<turn_aborted>"));
+    if (Array.isArray(ref.content)) ref.content.push({type:"input_text",text:"task register"});
+    else ref.content+="task register";
+    if (note) p.body.input.push({type:"message",role:"developer",content:note});
+    finish();
+    return p;
+  };
+  const first=render(start);
+  assert.ok(first.silentResumeStart);
+  const continued=[...start,...pair("b","exec_command",{cmd:"check B"},"result")];
+  const second=render(continued,"resume","Review open issues");
+  assert.equal(second.silentResumeStart,false);
+  assert.deepEqual(second.body.tools,first.body.tools);
+  assert.deepEqual(second.body.input.slice(0,first.body.input.length),first.body.input);
+  const done=[...continued,...edit("change")];
+  const third=render(done);
+  assert.deepEqual(third.body.input.slice(0,second.body.input.length),second.body.input);
+  const fresh=render([...done,user("New task")]);
+  assert.deepEqual(fresh.body.input.slice(0,third.body.input.length),third.body.input);
+  assert.equal((JSON.stringify(fresh.body.input).match(/возобновлена кнопкой/g)||[]).length,1);
+  assert.deepEqual(render(done,"resume","","none").body.tools,first.body.tools);
+  for (const p of [render(continued,"other"),render([...start,user("Стоп.")]),render([user("Changed"),...continued.slice(1)])])
+    assert.doesNotMatch(JSON.stringify(p.body.input),/возобновлена кнопкой|Review open issues/);
+});
+
+test("late task guidance is appended once and can be superseded without rewriting earlier steps",()=>{
+  const api=load();
+  for (const array of [false,true]) {
+    const render=(count,revision)=>{
+      const start=user(array?[{type:"input_text",text:"Task"}]:"Task");
+      const items=Array.from({length:count},(_,i)=>pair("c"+i,"exec_command",{cmd:"check "+i},"ok")).flat();
+      const raw=make([start,...items],"updates-"+array);
+      const {body}=api.prepareRequest(raw);
+      const finish=api.captureTurnSuffixes(body,raw);
+      if (revision) {
+        const text="\n\n[REQUIREMENT REGISTER]\n"+revision;
+        if (array) body.input[0].content.push({type:"input_text",text});
+        else body.input[0].content+=text;
+      }
+      finish();
+      return body.input;
+    };
+    let before=render(0,"");
+    for (const [i,revision] of ["first version","second version","second version","first version"].entries()) {
+      const input=render(i+1,revision);
+      assert.deepEqual(input.slice(0,before.length),before);
+      assert.equal(JSON.stringify(input.at(-1)).includes(revision),i!==2);
+      before=input;
+    }
+  }
+});
+
 test("tool metadata follows its result without moving actual developer constraints",()=>{
   const api=load();
   const block=text=>({type:"input_text",text});

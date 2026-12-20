@@ -928,6 +928,38 @@ function duplicateReviewer(item,source) {
 const taskNotes=new WeakMap();
 const turnSuffixes=new Map();
 let suffixChars=0;
+const generatedCounts=new WeakMap();
+const promptTails=new Map();
+
+function extendPromptHistory(body,scope) {
+  const input=body.input;
+  const end=input.length-(generatedCounts.get(body)||0);
+  if (!end) return;
+  const stored=promptTails.get(scope);
+  const added=clone(input.slice(end));
+  let key=deliveryHash(JSON.stringify([scope,body.instructions,body.tools]));
+  const insertions=[];
+  for (let i=0;i<end;i++) {
+    key=deliveryHash(key+JSON.stringify(input[i]));
+    const saved=stored?.get(key);
+    if (!saved || i+1===end) continue;
+    const next=input[i+1];
+    if (next?.role==="assistant" || ["reasoning","function_call","custom_tool_call"].includes(next?.type))
+      insertions.push([i+1,clone(saved)]);
+  }
+  for (const [at,items] of insertions.reverse()) input.splice(at,0,...items);
+  const tailStart=input.length;
+  return ()=>{
+    const tail=added.concat(input.slice(tailStart));
+    if (!tail.length || tail.some(x=>x.type!=="message" || !["developer","user"].includes(x.role))) return;
+    if (JSON.stringify(tail).length>12000) return;
+    const history=promptTails.get(scope)||new Map();
+    history.set(key,clone(tail));
+    if (history.size>64) history.delete(history.keys().next().value);
+    promptTails.set(scope,history);
+    if (promptTails.size>32) promptTails.delete(promptTails.keys().next().value);
+  };
+}
 
 function taskAdvice(body,text) {
   if (!taskNotes.has(body)) taskNotes.set(body,[]);
@@ -939,6 +971,7 @@ function captureTurnSuffixes(body,source) {
   const thread=requestCacheKey(source);
   const reusable=!/^(?:default$|model:)/.test(thread);
   let chain=deliveryHash(JSON.stringify([thread,body.model,memoryProjectFromBody(source)]));
+  const saveTail=reusable ? extendPromptHistory(body,chain) : null;
   const rows=[];
   for (const [index,item] of body.input.entries()) {
     if (!item) continue;
@@ -954,15 +987,37 @@ function captureTurnSuffixes(body,source) {
     rows.push({item,field,key,base:Array.isArray(value)?value.length:value,user,index});
   }
   return ()=>{
-    const notes=taskNotes.get(body);
+    saveTail?.();
+    const notes=taskNotes.get(body)||[];
     const anchor=rows.findLast(r=>r.user && !isUserControlEnvelope(messageContentText(r.item.content))) ||
       rows.findLast(r=>r.user && isCompactionSummaryItem(r.item));
     const tail=rows.at(-1);
-    if (notes?.length && tail) {
+    const updates=[];
+    if (reusable && tail) {
+      const versions=new Map();
+      for (const r of rows) {
+        const saved=turnSuffixes.get(r.key);
+        for (const [key,version] of saved?.updates||[]) versions.set(key,version);
+      }
+      for (const r of rows) {
+        const value=r.item[r.field];
+        if (typeof r.base==="string" && !value.startsWith(r.base)) continue;
+        const extra=value.slice(typeof r.base==="number"?r.base:r.base.length);
+        if (Array.isArray(extra) && extra.some(x=>x?.type!=="input_text" || typeof x.text!=="string")) continue;
+        const text=typeof extra==="string"?extra:extra.map(x=>x.text).join("\n");
+        r.version=deliveryHash(text);
+        const saved=turnSuffixes.get(r.key);
+        if (!saved || r===tail || r.index<anchor?.index || !text || r.version===(versions.get(r.key)||saved.version)) continue;
+        updates.push(text);
+        (tail.updates??=[]).push([r.key,r.version]);
+      }
+    }
+    if ((notes.length || updates.length) && tail) {
       const owner=anchor?.key||tail.key;
       const seen=new Set(rows.flatMap(r=>turnSuffixes.get(r.key)?.notes||[]));
       const fresh=notes.filter(note=>!seen.has(deliveryHash(owner+note)));
-      if (fresh.length) {
+      if (fresh.length || updates.length) {
+        if (updates.length) fresh.push("Updated context for the current task. Use the latest revision of each note:\n"+updates.join("\n"));
         const text="\n\n[Guidance for this task only]\n"+fresh.join("\n");
         if (typeof tail.item[tail.field]==="string") tail.item[tail.field]+=text;
         else tail.item[tail.field].push({type:"input_text",text});
@@ -975,12 +1030,12 @@ function captureTurnSuffixes(body,source) {
       const saved=turnSuffixes.get(key);
       const length=typeof base==="number"?base:base.length;
       if (typeof base==="string" && !value.startsWith(base)) continue;
-      if (saved && (value.length===length || r.index<anchor?.index)) {
+      if (saved && (value.length===length || r!==tail)) {
         if (typeof value==="string") item[field]=base+saved.extra;
         else value.splice(length,value.length-length,...clone(saved.extra));
         continue;
       }
-      if (value.length<=length) continue;
+      if (value.length<length || value.length===length && r!==tail && !r.user) continue;
       const extra=value.slice(length);
       if (Array.isArray(extra) && extra.some(x=>x.type!=="input_text" || typeof x.text!=="string")) continue;
       const size=typeof extra==="string"?extra.length:extra.reduce((n,x)=>n+x.text.length,0);
@@ -995,7 +1050,7 @@ function captureTurnSuffixes(body,source) {
         continue;
       }
       suffixChars+=size-(saved?.size||0);
-      turnSuffixes.set(key,{extra:clone(extra),size,notes:r.notes});
+      turnSuffixes.set(key,{extra:clone(extra),size,notes:r.notes,version:r.version,updates:r.updates});
       while (suffixChars>2000000 || turnSuffixes.size>1024) {
         const oldest=turnSuffixes.keys().next().value;
         suffixChars-=turnSuffixes.get(oldest).size;
@@ -3981,6 +4036,7 @@ function prepareRequest(original) {
     : { truncated: 0, beforeChars: 0, afterChars: 0, deferred: true };
   pruneOrphanProgressMessages(body);
   rewriteTools(body, maps);
+  const historyLength=body.input?.length;
   if (!isCompaction && Array.isArray(original.input) && Array.isArray(body.tools)) {
     applyDeliveryPolicy(body, maps, deliveryScope(original),ledgers.has(original));
   }
@@ -3988,7 +4044,7 @@ function prepareRequest(original) {
   if (routeApiExistenceQuestion(body)) diag("EVIDENCE documentation call selected for API-existence question");
   const buttonResume = !isCompaction && resumesInterruptedTurn(original.input);
   const resumeContinuation = ensureResumeContinuationDirective(body, buttonResume);
-  if (!isCompaction && !resumeContinuation) routeUserDecision(original, body);
+  if (!isCompaction) routeUserDecision(original, body, resumeContinuation);
   const planner = ["update_plan", "mcp__task_plan__update_plan"].find(name => maps.functionByName.has(name));
   if (!isCompaction && !resumeContinuation && planner &&
       (!body.tool_choice || body.tool_choice === "auto") && Array.isArray(original.input)) {
@@ -4001,6 +4057,7 @@ function prepareRequest(original) {
       diag("WORKFLOW initial plan requested");
     }
   }
+  if (Array.isArray(body.input) && body.input.length>historyLength) generatedCounts.set(body,body.input.length-historyLength);
   if (resumeContinuation) diag("RESUME_CONTINUATION injected directive (tail)");
   // Autonomy protocol is maintained cleanly in instructions without polluting input history turns.
 
@@ -5621,9 +5678,8 @@ function requestWording(source) {
   return text.replace(/\s+/gu, " ").replace(/[’]/gu, "'").toLowerCase();
 }
 
-function routeUserDecision(original, body) {
-  if (!Array.isArray(original.input) || !Array.isArray(body.tools) || !Array.isArray(body.input) ||
-      original.tool_choice && original.tool_choice !== "auto" || userPausedTask(original)) return;
+function routeUserDecision(original, body, resuming=false) {
+  if (!Array.isArray(original.input) || !Array.isArray(body.tools) || !Array.isArray(body.input)) return;
   const tool = body.tools.find(t => t.name === "message_user__request_user_input" || t.name === "request_user_input");
   if (!tool || /only available in plan mode/i.test(tool.description || "")) return;
   const meta = original.client_metadata;
@@ -5637,6 +5693,7 @@ function routeUserDecision(original, body) {
     } catch { return; }
   }
   tool.description = "Ask the user in the interactive question panel. Use for explicit requests to ask, or a necessary choice only the user can make. Wait for the answer and honor it. Never ask again for an answered choice. " + (tool.description || "");
+  if (resuming || original.tool_choice && original.tool_choice !== "auto" || userPausedTask(original)) return;
   const tail = original.input.findLast(x => !["developer", "system"].includes(x?.role));
   if (!isUserMessageItem(tail)) return;
   const raw = messageContentText(tail.content);
