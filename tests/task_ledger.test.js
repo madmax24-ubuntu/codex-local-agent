@@ -21,7 +21,7 @@ function load() {
   instance.filename=filename;
   instance.paths=Module._nodeModulePaths(path.dirname(filename));
   instance._compile(source.slice(0,source.lastIndexOf('if (process.argv.includes("--selftest"))'))+
-    "module.exports={captureTurnSuffixes,taskAdvice,duplicateReviewer,recentProgressEvidence,allowLedgerRetry,deliveryReport,saveCheckpoint,updateCheckpointSummary,ledgerWait,sendLedgerWait,completionProof,ledgers,trackRequirements,ledgerPolicy,ledgerDecision,prepareRequest,SseTranslator,buildCompactionContinuity,buildCompactionRecoverySummary}",filename);
+    "module.exports={rememberRetry,retryWireBody,captureTurnSuffixes,taskAdvice,duplicateReviewer,recentProgressEvidence,allowLedgerRetry,deliveryReport,saveCheckpoint,updateCheckpointSummary,ledgerWait,sendLedgerWait,completionProof,ledgers,trackRequirements,ledgerPolicy,ledgerDecision,prepareRequest,SseTranslator,buildCompactionContinuity,buildCompactionRecoverySummary}",filename);
   return instance.exports;
 }
 const file=path.join(root,"attachments","test-id","pasted-text.txt");
@@ -464,6 +464,35 @@ test("partial hint replay keeps prior task text but never reuses guidance for a 
     assert.deepEqual(render(true,"old").slice(0,-1),original);
     assert.equal(render(true,"changed")[2].output,"changed");
   }
+});
+
+test("retry guidance stays on the wire only with its matching branch, tool call and result",()=>{
+  const api=load();
+  const wire=(input,thread="test")=>api.retryWireBody({input},make(input,thread));
+  const start=[user("Verify output")];
+  const tail=[{type:"message",role:"assistant",content:"Проверю."},user("[SYSTEM: Verify now.]")];
+  const first=pair("call1","exec_command",{cmd:"check"},"ok");
+  const second=pair("call2","exec_command",{cmd:"verify"},"ok");
+  const raw=[...start,{type:"reasoning"},...first];
+  const tr=new api.SseTranslator(api.prepareRequest(make(start)).maps,{continuationDepth:1});
+  tr.event({type:"response.output_item.done",item:first[0]});
+  assert.equal(tr.retryCallId,"call1");
+  api.rememberRetry(wire(start).scope,tr.retryCallId,tail);
+  const next=wire(raw);
+  assert.deepEqual(next.body.input,[...start,...tail,...raw.slice(1)]);
+  assert.equal(raw.length,4);
+  api.rememberRetry(next.scope,"call2",[tail[1]]);
+  assert.deepEqual(wire([...raw,...second]).body.input,[...next.body.input,tail[1],...second]);
+  for (const input of [[...start,first[0]],[...start,...second],[user("Changed"),...first],[...start,user("Stop"),...first]])
+    assert.deepEqual(wire(input).body.input,input);
+  assert.deepEqual(wire(raw,"another").body.input,raw);
+  assert.deepEqual(wire(raw,"").body.input,raw);
+  api.rememberRetry(wire(start).scope,null,tail,"Verified");
+  const final=[...start,{type:"message",role:"assistant",content:[{type:"output_text",text:"Verified"}]},user("Next")];
+  assert.deepEqual(wire(final).body.input,[...start,...tail,...final.slice(1)]);
+  final[1].content[0].text="Changed";
+  assert.deepEqual(wire(final).body.input,final);
+  assert.deepEqual(wire(raw).body.input,raw);
 });
 
 const rootBrief=label=>user("Реализуй "+label+"\n1. Добавь экспорт\n2. Добавь импорт\n3. Проверь ошибки");

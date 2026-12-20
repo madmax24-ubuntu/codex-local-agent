@@ -1005,6 +1005,45 @@ function captureTurnSuffixes(body,source) {
   };
 }
 
+const retryHistory=new Map();
+
+function rememberRetry(scope,callId,tail,reply) {
+  const answer=!callId && reply?.trim() && deliveryHash(reply.trim());
+  if (!scope || !(callId || answer) || !Array.isArray(tail) || !tail.length || tail.length>2 ||
+      tail.some(x=>x.type!=="message") || tail.at(-1).role!=="user" ||
+      tail.length===2 && tail[0].role!=="assistant") return;
+  const size=approxTextTokens(JSON.stringify(tail));
+  if (size>3072) return;
+  retryHistory.set(scope,{callId,answer,tail:clone(tail),size});
+  if (retryHistory.size>128) retryHistory.delete(retryHistory.keys().next().value);
+}
+
+function retryWireBody(body,source) {
+  const thread=requestCacheKey(source);
+  if (!Array.isArray(body.input) || /^(?:default$|model:)/.test(thread)) return {body};
+  let scope=deliveryHash(JSON.stringify([thread,memoryProjectFromBody(source),body.model,body.instructions,body.tools]));
+  const input=[];
+  let budget=Math.min(4096,Math.floor(effectiveNCtx()*0.015));
+  for (const [i,item] of body.input.entries()) {
+    const saved=retryHistory.get(scope);
+    if (saved && saved.size<=budget) {
+      let j=i;
+      while (body.input[j]?.type==="reasoning") j++;
+      const step=body.input[j];
+      const match=saved.callId ? step?.type==="function_call" && step.call_id===saved.callId &&
+        body.input.slice(j+1,j+16).some(x=>x?.type==="function_call_output" && x.call_id===saved.callId) :
+        step?.role==="assistant" && deliveryHash(messageContentText(step.content).trim())===saved.answer;
+      if (match) {
+        input.push(...saved.tail);
+        budget-=saved.size;
+      }
+    }
+    input.push(item);
+    scope=deliveryHash(scope+JSON.stringify(item));
+  }
+  return {body:input.length===body.input.length?body:{...body,input},scope};
+}
+
 function recordPromptShape(body, source) {
   if (SELFTEST_MODE || !Array.isArray(body.input)) return;
   const hash = value => crypto.createHash("sha256").update(JSON.stringify(value ?? null)).digest("hex").slice(0, 20);
@@ -6330,6 +6369,8 @@ class SseTranslator {
   // event per the SSE standard. v16.0-v16.2 returned only one '\n', so multiple
   // synthetic data lines could be concatenated into one invalid JSON event.
   event(obj) {
+    if (this.continuationDepth && obj.type==="response.output_item.done" &&
+        /^(?:function_call|custom_tool_call)$/.test(obj.item?.type)) this.retryCallId ||= obj.item.call_id;
     return "data: " + JSON.stringify(obj) + "\n\n";
   }
 
@@ -7069,12 +7110,14 @@ function createServer() {
           if (CACHE_PROMPT) prepared.body.cache_prompt = true;
           if (LLAMA_SLOT >= 0) prepared.body.id_slot = LLAMA_SLOT;
           sanitizeSurrogates(prepared.body);
-          requestMeta.requestChars = estimateRequestChars(prepared.body);
-          if (!requestMeta.isCompaction) recordPromptShape(prepared.body, parsed);
+          const wire=requestMeta.isCompaction?{body:prepared.body}:retryWireBody(prepared.body,parsed);
+          requestMeta.wire=wire;
+          requestMeta.requestChars = estimateRequestChars(wire.body);
+          if (!requestMeta.isCompaction) recordPromptShape(wire.body, parsed);
           requestMeta.sentAt = Date.now();
           diag(`${kind} request bytes=${decoded.length} input before=[${beforeTypes.join(",")}] after=[${afterTypes.join(",")}]`);
 
-          outbound = Buffer.from(JSON.stringify(prepared.body));
+          outbound = Buffer.from(JSON.stringify(wire.body));
 
           if (maps.namespaceByFlat.size || maps.customByName.size) {
             log(
@@ -7400,7 +7443,8 @@ function createServer() {
               primaryPipe.flushChat();
 
               const buildAutoContinueRequest = (sourceTr, fallbackText, isChained) => {
-                const nextBody = clone(requestMeta.prepared.body);
+                const wire=requestMeta.wire;
+                const nextBody = clone(wire.body);
                 const finalRepair = sourceTr.continuationReason === "malformed-tool-markup" && sourceTr.continuationDepth === 2;
                 if (!finalRepair && sourceTr.continuationReason === "malformed-tool-markup" && nextBody.tools?.length && (!nextBody.tool_choice || nextBody.tool_choice === "auto")) {
                   nextBody.tool_choice = "required";
@@ -7481,7 +7525,8 @@ function createServer() {
                 nextHeaders["content-length"] = String(nextOutbound.length);
                 nextHeaders["accept-encoding"] = "identity";
                 nextHeaders["connection"] = "close";
-                return { outbound: nextOutbound, headers: nextHeaders };
+                recordPromptShape(nextBody,requestMeta.completionSource);
+                return { outbound: nextOutbound, headers: nextHeaders, tail:nextBody.input?.slice(wire.body.input.length) };
               };
 
               if (tr.needsContinuation && !downstreamClosed && requestMeta.prepared?.body) {
@@ -7538,6 +7583,8 @@ function createServer() {
                       streamFinished = upstreamFinished = attemptState.done = true;
                       clearInterval(heartbeatInterval);
                       if (!next.sawCompletedForwarded) writeTranslated(next.syntheticCompletedEvents());
+                      if (!downstreamClosed && !next.needsContinuation && next.sawCompletedForwarded)
+                        rememberRetry(requestMeta.wire.scope,next.retryCallId,payload.tail,next.sawToolCall?"":next.text);
                       diag("AUTO_CONTINUE finished depth=" + depth + " tool=" + Number(next.sawToolCall));
                       res.end();
                     });
@@ -7669,8 +7716,10 @@ function createServer() {
                     nonstreamOutput=compactResponse.output=nonstreamOutput.filter(item=>!duplicateReviewer(item,requestMeta.completionSource));
                     if (!nonstreamOutput.some(item=>item.type==="function_call" || item.type==="custom_tool_call")) {
                       if (requestMeta.allowAutoContinue && !requestMeta.jsonRepair && !downstreamClosed && !responseCommitted) {
-                        const retry=clone(requestMeta.prepared.body);
+                        const retry=clone(requestMeta.wire.body);
                         retry.input.push({type:"message",role:"user",content:[{type:"input_text",text:"[SYSTEM: "+reviewRedirect+"]"}]});
+                        requestMeta.retryTail=retry.input.slice(requestMeta.wire.body.input.length);
+                        recordPromptShape(retry,requestMeta.completionSource);
                         outbound=Buffer.from(JSON.stringify(retry));
                         headers["content-length"]=outbound.length;
                         requestMeta.jsonRepair=true;
@@ -7698,9 +7747,11 @@ function createServer() {
                     (decision ? allowLedgerRetry(requestMeta.completionSource,decision) : shouldAuditDelivery(responseText, requestMeta.completionSource));
                   if ((malformed || audit) && !recovery && !requestMeta.jsonRepair && !downstreamClosed && !responseCommitted &&
                       requestMeta.prepared?.body?.tools?.length && Array.isArray(requestMeta.prepared.body.input)) {
-                    const retry = clone(requestMeta.prepared.body);
+                    const retry = clone(requestMeta.wire.body);
                     if (audit) retry.input.push({type:"message",role:"assistant",content:[{type:"output_text",text:responseText}]});
                     retry.input.push({type:"message",role:"user",content:[{type:"input_text",text:audit ? (decision?.gap || auditDirective) : repairToolDirective(requestMeta.completionSource)}]});
+                    requestMeta.retryTail=retry.input.slice(requestMeta.wire.body.input.length);
+                    recordPromptShape(retry,requestMeta.completionSource);
                     outbound = Buffer.from(JSON.stringify(retry));
                     headers["content-length"] = String(outbound.length);
                     requestMeta.jsonRepair = true;
@@ -7724,6 +7775,10 @@ function createServer() {
                     }
                     completeLessons(requestMeta.memoryTask, responseText, !incomplete && qualified === reported && compactResponse.status === "completed");
                     if (!incomplete && qualified === reported) rememberCompletedTask(requestMeta.memoryTask, responseText);
+                  }
+                  if (requestMeta.retryTail && compactResponse.status==="completed" && !downstreamClosed) {
+                    const call=compactResponse.output?.find(x=>x.type==="function_call" || x.type==="custom_tool_call");
+                    rememberRetry(requestMeta.wire.scope,call?.call_id,requestMeta.retryTail,call?"":responseText);
                   }
                 }
                 output = Buffer.from(JSON.stringify(obj));
