@@ -261,7 +261,7 @@ async function main() {
     assert.strictEqual(stalledAttempts, 2);
     assert.match(stalled.text, /STALL_RECOVERED/);
     assert.strictEqual((stalled.text.match(/"type":"response.created"/g) || []).length, 1);
-    assert.match(fs.readFileSync(diagPath, "utf8"), /UPSTREAM_IDLE_TIMEOUT idle_ms=200/);
+    assert.match(fs.readFileSync(diagPath, "utf8"), /UPSTREAM_IDLE_TIMEOUT configured_ms=200 elapsed_ms=\d+/);
     const frame = name => ({ type: "input_image", image_url: "data:image/png;base64," + name });
     const input = [
       { role: "user", content: [{ type: "input_text", text: "Inspect scene" }, frame("USERFRAME")] },

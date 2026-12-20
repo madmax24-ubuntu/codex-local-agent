@@ -21,7 +21,7 @@ function load() {
   instance.filename=filename;
   instance.paths=Module._nodeModulePaths(path.dirname(filename));
   instance._compile(source.slice(0,source.lastIndexOf('if (process.argv.includes("--selftest"))'))+
-    "module.exports={allowLedgerRetry,deliveryReport,saveCheckpoint,updateCheckpointSummary,ledgerWait,sendLedgerWait,completionProof,ledgers,trackRequirements,ledgerPolicy,ledgerDecision,prepareRequest,SseTranslator,buildCompactionContinuity,buildCompactionRecoverySummary}",filename);
+    "module.exports={recentProgressEvidence,allowLedgerRetry,deliveryReport,saveCheckpoint,updateCheckpointSummary,ledgerWait,sendLedgerWait,completionProof,ledgers,trackRequirements,ledgerPolicy,ledgerDecision,prepareRequest,SseTranslator,buildCompactionContinuity,buildCompactionRecoverySummary}",filename);
   return instance.exports;
 }
 const file=path.join(root,"attachments","test-id","pasted-text.txt");
@@ -43,6 +43,85 @@ const send=(api,body,text="Готово. Остальное вне подтве�
   ]}})).map(line=>JSON.parse(line.slice(5)));
   return {events,tr,ledger:api.ledgers.get(body),call:events.at(-1)?.response?.output?.find(x=>x.type==="function_call")};
 };
+test("late review gaps survive a shorter progress file, a restart and repeated compaction",()=>{
+  const task=Array.from({length:19},(_,i)=>"## "+(i+1)+". Area "+(i+1)+"\n- Implement the requested module "+i+"\n- Verify details").join("\n");
+  const thread="progress-sync";
+  const api=load();
+  const initial=[user(task),...edit("start")];
+  const first=send(api,make(initial,thread));
+  const ledger=first.ledger;
+  assert.equal(ledger.state.items.length,19);
+  const gaps=[1,2,3,5,7,17,18,19];
+  const review=ledger.state.items.map((r,i)=>r.id+(gaps.includes(i+1)?" OPEN "+"verified earlier work ".repeat(18)+"remaining asset "+(i+1):" PASS tests passed in module "+i)).join("\n");
+  ledger.assess(review,true);
+  ledger.save();
+  const items=[...initial,...pair("progress","apply_patch",{input:"*** Update File: notes/work-progress.md\n@@\n-R7 old work\n+R1/R2 and Р3 pending.\n*** Update File: app.js\n+const R7 = true;"},"Success. Updated the following files:\nM notes/work-progress.md")];
+  const policy=(api,items)=>{
+    const body=make(items,thread);
+    api.trackRequirements(body);
+    const prepared=api.prepareRequest(body);
+    api.ledgerPolicy(body,prepared.body);
+    return {ledger:api.ledgers.get(body),text:JSON.stringify(prepared.body.input.at(-1)),body};
+  };
+  let state=policy(api,items);
+  assert.match(state.text,/work-progress.md/);
+  assert.match(state.text,/Coverage check: R1, R2, R3, R5, R7, R17, R18, R19/);
+  assert.match(state.text,/Changes postdate these findings: R1, R2, R3, R5, R7, R17, R18, R19/);
+  assert.match(state.text,/No explicit reference in the latest record additions: R5, R7, R17, R18, R19/);
+  assert.match(state.ledger.audit(),/No explicit reference in the latest record additions: R5, R7/);
+  assert.match(state.text,/remaining asset 19/);
+  assert.equal(state.ledger.findings().length<=2400,true);
+  assert.deepEqual(state.ledger.findings().match(/^R\d+/gm),gaps.map(i=>"R"+i));
+  assert.match(state.ledger.audit(),/remaining asset 7/);
+  assert.match(state.ledger.audit(),/remaining asset 19/);
+  const normal=policy(api,[...items,...pair("read","exec_command",{cmd:"dir"},"ok")]);
+  assert.doesNotMatch(normal.text,/Open findings to verify/);
+  for(let n=0;n<3;n++) {
+    const cont=api.buildCompactionContinuity(state.body);
+    cont.register={key:state.ledger.state.key,outline:state.ledger.outline(2200)};
+    const summary=api.buildCompactionRecoverySummary(state.body,cont);
+    assert.match(summary,/SCOPE ITEM: R19 open .*remaining asset 19/);
+    state=policy(load(),[user(summary),user("Продолжай")]);
+    assert.match(state.text,/remaining asset 7/);
+    assert.match(state.text,/remaining asset 19/);
+    assert.match(state.text,/Coverage check: R1, R2, R3, R5, R7, R17, R18, R19/);
+  }
+});
+
+test("post-checkpoint evidence uses successful observations and current progress, not failed edits or deleted lines",()=>{
+  const api=load();
+  const old=user("# CONTEXT CHECKPOINT SUMMARY\n## Completed\n- stale summary");
+  const records=[
+    ...pair("image","view_image",{path:"C:\\temp\\proof.png"},[{type:"input_image",image_url:"data:image/png;base64,IGNORED"}]),
+    ...pair("missing","view_image",{path:"missing.png"},"image not found"),
+    ...pair("bad","apply_patch",{input:"*** Update File: status.md\n+failed change"},"Exit code: 1"),
+    ...pair("good","apply_patch",{input:"*** Update File: docs/status.md\n-not verified\n+updated proof\n*** Update File: other.js\n+unrelated"},"patch applied"),
+    ...pair("log","exec_command",{cmd:"cat docs/progress.md"},"## Completed\n- already tested\n## Pending\n- unrelated")
+  ];
+  records[1].output=JSON.parse(records[1].output);
+  assert.equal(api.recentProgressEvidence({input:records}),"");
+  const result=api.recentProgressEvidence({input:[old,...records, user("Continue")]});
+  assert.match(result,/view_image returned proof\.png/);
+  assert.match(result,/updated proof.*already tested/);
+  assert.doesNotMatch(result,/stale summary|not verified|unrelated|IGNORED|missing.png|failed change/);
+  assert.equal(api.recentProgressEvidence({input:[old,...records,old]}),"");
+});
+
+test("review reminders respect new evidence, cancellation, rechecks and unrelated edits",()=>{
+  const ledger=new TaskLedger(root,"progress-isolation").open({identity:"first",source:"1. Add product search\n2. Add filters\n3. Verify loading"});
+  ledger.assess("R1 OPEN search is missing\nR2 OPEN missing filters\nR3 OPEN stale content",true);
+  ledger.assess("R1 PASS search.test.js passed, returned 3 matching records",true);
+  ledger.save();
+  ledger.open({identity:"first",updates:["cancel R2"]});
+  ledger.ingest(pair("edit","apply_patch",{input:"*** Update File: lib/status.js"},"patch applied"),x=>x.output,()=>false);
+  assert.equal(ledger.state.progressCall,undefined);
+  assert.doesNotMatch(ledger.reconcile(),/missing filters|search is missing/);
+  assert.match(ledger.reconcile(),/Previously verified.*R1/);
+  assert.match(ledger.reconcile(),/R3 stale content/);
+  const other=new TaskLedger(root,"progress-isolation").open({identity:"second",source:"1. Build parser\n2. Add tests"});
+  assert.equal(other.reconcile(),"");
+});
+
 test("partial review survives restart, shorter plans and three compactions, then resumes only real gaps",()=>{
   fs.mkdirSync(path.dirname(file),{recursive:true});
   const brief=Array.from({length:15},(_,i)=>"## "+(i+1)+". Area "+(i+1)+"\n- Test behavior "+(i+1)+"\n- Verify details").join("\n");

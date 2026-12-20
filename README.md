@@ -6,6 +6,18 @@
 
 [Quick start](#quick-start) · [Tested models](#tested-models-and-codex-versions) · [Русская документация](docs/README.ru.md)
 
+## Windows x64 · One-click setup
+
+**[Download Install-Windows.cmd](https://github.com/madmax24-ubuntu/codex-local-agent/releases/download/v2.2.1/Install-Windows.cmd)** · [Portable ZIP](https://github.com/madmax24-ubuntu/codex-local-agent/releases/download/v2.2.1/codex-local-agent-v2.2.1.zip)
+
+Start your llama.cpp server and double-click the downloaded installer. It checks the archive's SHA-256, installs under `%LOCALAPPDATA%\CodexLocalAgent`, opens VS Code and adds a desktop shortcut. The default server is `http://127.0.0.1:8080`. If it is unavailable, enter the URL of your trusted server. Choose a model if prompted. Open your project folder in the new window and select Codex.
+
+The first launch needs internet access and about 5 GB of free space. It downloads roughly 1 GB from the upstream distributors, checks SHA-256 and installs VS Code Portable 1.150.0, OpenAI Codex extension 26.825.51511, Codex CLI 0.177.1, Node.js 24.12.0 and Python 3.13.12. The editor and extension have automatic updates disabled. Review security updates manually. These are stock distributions. Models, llama.cpp and optional MCP servers are separate.
+
+The launcher creates a separate `portable/codex-home` with `config.toml`, model catalog, editable `AGENTS.md`, workspace sandbox, questions, one subagent and compaction at 97% of usable context. The server supplies the context size and vision support when available. Model aliases can hide capabilities. Set `CLA_PROFILE=qwen` or `generic`, `CLA_VISION=1`, `CLA_LANGUAGE=Russian` or `CLA_CONTEXT` in tokens per slot before setup if needed. Supply a required server key through `LLAMA_API_KEY` at each launch. Use only a trusted endpoint.
+
+For a custom location extract the **Portable ZIP** into a short writable path outside Temp and run `Start-Windows.cmd`. Reuse it to launch without overwriting your profile. Run `Start-Windows.cmd --check` to validate the installation without opening the editor. To switch servers, close this editor and run `Start-Windows.cmd --configure` from its folder. It backs up generated files before rebuilding them and keeps your instructions. The manual setup below remains available.
+
 ## What the agent brings to a coding session
 
 Suppose you ask the agent to fix a freeze, then add “keep the current UI and don't publish anything.” The harness helps it retain both instructions, compare the same workload before and after the change, and carry the last verified step through context compaction. You can inspect the diff in Codex and request an independent review.
@@ -47,6 +59,10 @@ The reviewer receives a short chronological record of successful edits and selec
 To return after a side task, send `Resume the main task`. The proxy looks for unfinished tracked work in the same thread and working directory. If several tasks match, send the listed command, such as `Resume task #abcd1234`. Missing or ambiguous records trigger a question before any tools run. A short addition can follow the command, for example `Resume the main task, also check CSV export`. Plain `Continue` stays with the current conversation. Set `CODEX_MAIN_TASK_RESTORE=0` before launch to disable explicit recovery.
 
 For multi-part briefs the agent separates common Russian and English requests into numbered outcomes and keeps those IDs during compaction. Each outcome needs its own evidence. Broad replacements call for a before-and-after comparison and a functional check. The agent keeps numbered sections with their subitems. When a resource or provider changes, the reviewer can check what the application loads using tests, logs or direct observations. No specific JSON format is required. A failed runtime check keeps the item open until corrected. Verified progress renews the retry budget. Repeated patches alone do not. An intentional fallback for missing input is a separate case. The checks rely on the model’s tests and review. They can miss requirements or reject valid evidence, especially with ambiguous wording or custom runners.
+
+When a reviewer flags several gaps, the agent shares the available space across open items. After a checkpoint it distinguishes older findings from later observations. When updating a progress file, it checks additions for missing references and asks the model to verify actual coverage. A missing ID alone never proves that work is missing. The proxy does not rewrite your journal on its own.
+
+Local skill discovery works without network access. Set `CODEX_REMOTE_SKILL_LOOKUP=1` before launch to allow the proxy to query skills.sh and retrieve skill instructions from GitHub. Lookups can disclose skill names, topic keywords and repository paths. The proxy caches documents under `checkpoints/skill-docs` and supplies relevant instructions as work progresses. Review third-party instructions before trusting them.
 
 ## Tested models and Codex versions
 
@@ -213,6 +229,9 @@ The installer creates:
 - `model_catalog.json`
 - `mcp_supervisor.js`
 - `proxy.js`
+- `task_ledger.js`, `project_journal.js` and `technical_lessons.js`
+- `local_skill_catalog.js`, `skill_registry.js` and `skill_workflow.js`
+- `upstream_routes.js` and `set_context_size.js`
 - `proxy_watchdog.ps1`
 - `env.cmd` and `env.sh`
 - `start-proxy.cmd` and `start-proxy.sh`
@@ -273,6 +292,24 @@ node set_context_size.js 64k --vision=off
 # View current configuration and calculated thresholds
 node set_context_size.js --status
 ```
+
+## Optional Windows LAN failover
+
+The default is a single upstream. For two routes to the **same server**, set the installer upstream to its NetBird URL. Create `upstream.local.json` beside the installed `proxy.js` using your own values. The example uses fictional addresses.
+
+```json
+{
+  "primary": "http://100.64.0.10:8080",
+  "lan": "http://192.168.10.11:8080",
+  "gateway": "192.168.10.1",
+  "gatewayMac": "02-00-00-00-00-01",
+  "serverMac": "02-00-00-00-00-02"
+}
+```
+
+Use the exact origin of `LLAMA_UPSTREAM` for `primary`. Both URLs need the same protocol and a working `/health` endpoint. Restart the proxy and check the `route` field at its local `/health` endpoint. Remove the file and restart to disable switching.
+
+The agent checks the LAN subnet and Windows ARP entries for both devices before sending a task directly. MAC checks help avoid accidental IP collisions. Use authenticated TLS for server identity on untrusted networks. On NetBird, the proxy checks for a return to the LAN every 30 seconds. When both paths are offline, a pending request can wait until connectivity returns or the client cancels. A partial response already sent to Codex is not replayed automatically.
 
 ## Environment variables
 

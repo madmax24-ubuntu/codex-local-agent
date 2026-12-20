@@ -38,7 +38,7 @@ function Get-ProxyProcess {
     $proxyProcessId = 0
     if (-not [int]::TryParse([string]$value, [ref]$proxyProcessId)) { return $null }
     $process = Get-CimInstance Win32_Process -Filter "ProcessId=$proxyProcessId" -ErrorAction SilentlyContinue
-    if ($process -and $process.Name -ieq 'node.exe' -and $process.CommandLine -like ('*' + [IO.Path]::GetFileName($proxyScript) + '*')) { return $process }
+    if ($process -and $process.Name -ieq 'node.exe' -and $process.CommandLine.TrimEnd('"').EndsWith($proxyScript, [StringComparison]::OrdinalIgnoreCase)) { return $process }
     return $null
 }
 
@@ -50,7 +50,7 @@ function Test-ProxyHealth([int]$TimeoutSec) {
 }
 
 function Start-ProxyProcess {
-    $process = Start-Process -FilePath 'node.exe' -ArgumentList @($proxyScript) -WorkingDirectory $env:CODEX_HOME -WindowStyle Hidden -RedirectStandardOutput $env:PROXY_STDOUT -RedirectStandardError $env:PROXY_STDERR -PassThru
+    $process = Start-Process -FilePath 'node.exe' -ArgumentList ('"' + $proxyScript + '"') -WorkingDirectory $env:CODEX_HOME -WindowStyle Hidden -RedirectStandardOutput $env:PROXY_STDOUT -RedirectStandardError $env:PROXY_STDERR -PassThru
     if (-not $process) { Write-WatchdogLog 'restart_failed no_process'; return $false }
     Set-Content -LiteralPath $proxyPidFile -Value $process.Id -Encoding ASCII
     Write-WatchdogLog "restart_started pid=$($process.Id)"

@@ -7,3 +7,5 @@ mcp-tool-cache.json
 generated/
 *.log
 *.pid
+upstream.local.json
+/portable/

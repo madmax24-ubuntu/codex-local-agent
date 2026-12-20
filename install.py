@@ -226,7 +226,7 @@ def render_config(settings: Settings) -> str:
     if settings.user_input:
         lines.insert(lines.index("[features]") + 1, "default_mode_request_user_input = true")
     if settings.subagents:
-        lines.extend(["[agents]", "max_concurrent_threads_per_session = 1", "max_depth = 1",
+        lines.extend(["[agents]", "enabled = true", "max_concurrent_threads_per_session = 1", "max_depth = 1",
                       'default_subagent_reasoning_effort = "low"', ""])
     if settings.windows_mxc:
         lines.insert(1, 'default_permissions = ":workspace"')
@@ -389,7 +389,7 @@ def backup(path: Path) -> Path:
 
 def write_install(settings: Settings, force: bool, dry_run: bool) -> list[Path]:
     source_proxy = Path(__file__).resolve().with_name("proxy.js")
-    proxy_modules = ("local_skill_catalog.js", "project_journal.js", "technical_lessons.js", "task_ledger.js", "skill_registry.js", "set_context_size.js")
+    proxy_modules = ("local_skill_catalog.js", "project_journal.js", "technical_lessons.js", "task_ledger.js", "skill_registry.js", "skill_workflow.js", "upstream_routes.js", "set_context_size.js")
     source_mcp_supervisor = Path(__file__).resolve().with_name("mcp_supervisor.js")
     source_watchdog = Path(__file__).resolve().with_name("proxy_watchdog.ps1")
     if not source_proxy.exists():

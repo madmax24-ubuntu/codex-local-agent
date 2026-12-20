@@ -1,0 +1,19 @@
+@echo off
+setlocal DisableDelayedExpansion
+set "CLA_DEST=%LOCALAPPDATA%\CodexLocalAgent\@BUILD@"
+set "CLA_ZIP=https://github.com/madmax24-ubuntu/codex-local-agent/releases/download/v2.2.1/codex-local-agent-v2.2.1.zip?build=@BUILD@"
+set "CLA_HASH=@HASH@"
+if exist "%CLA_DEST%\Start-Windows.cmd" goto start
+echo Downloading Codex Local Agent...
+powershell.exe -NoProfile -Command "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $stage=$env:CLA_DEST+'-'+[guid]::NewGuid().ToString('N'); [void][IO.Directory]::CreateDirectory($stage); $zip=Join-Path $stage 'agent.zip'; Invoke-WebRequest -UseBasicParsing -Uri $env:CLA_ZIP -OutFile $zip; if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $env:CLA_HASH) { throw 'Archive changed. Download the current installer from GitHub.' }; Expand-Archive -LiteralPath $zip -DestinationPath $stage; [IO.Directory]::Move((Join-Path $stage 'codex-local-agent-v2.2.1'),$env:CLA_DEST); Remove-Item -LiteralPath $zip; [IO.Directory]::Delete($stage)"
+if errorlevel 1 (
+    echo Download failed. Please retry with the latest installer.
+    pause
+    exit /b 1
+)
+:start
+cd /d "%CLA_DEST%" || exit /b 1
+call Start-Windows.cmd
+if errorlevel 1 exit /b 1
+if defined CLA_SETUP_ONLY exit /b 0
+powershell.exe -NoProfile -Command "$file=Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'Codex Local Agent.lnk'; if (!(Test-Path -LiteralPath $file)) { $link=(New-Object -ComObject WScript.Shell).CreateShortcut($file); $link.TargetPath=Join-Path $env:CLA_DEST 'Start-Windows.cmd'; $link.WorkingDirectory=$env:CLA_DEST; $link.IconLocation=(Join-Path $env:CLA_DEST 'portable\vscode-1.150.0\Code.exe')+',0'; $link.Save() }"
