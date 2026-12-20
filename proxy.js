@@ -919,6 +919,92 @@ function usageFrom(obj) {
 
 const priorPromptShapes = new Map();
 
+const managedReview=new WeakSet();
+const reviewRedirect="The proxy already manages this review. A duplicate spawn was not executed. Continue with the existing evidence, handle open findings or return the verified outcome.";
+function duplicateReviewer(item,source) {
+  return item?.type==="function_call" && /^(?:multi_agent_v\d+__)?spawn_agent$/.test(item.name) &&
+    (!item.namespace || /^multi_agent_v\d+$/.test(item.namespace)) && managedReview.has(source);
+}
+const taskNotes=new WeakMap();
+const turnSuffixes=new Map();
+let suffixChars=0;
+
+function taskAdvice(body,text) {
+  if (!taskNotes.has(body)) taskNotes.set(body,[]);
+  taskNotes.get(body).push(text);
+}
+
+function captureTurnSuffixes(body,source) {
+  if (!Array.isArray(body.input)) return;
+  const thread=requestCacheKey(source);
+  const reusable=!/^(?:default$|model:)/.test(thread);
+  let chain=deliveryHash(JSON.stringify([thread,body.model,memoryProjectFromBody(source)]));
+  const rows=[];
+  for (const [index,item] of body.input.entries()) {
+    if (!item) continue;
+    const user=isUserMessageItem(item);
+    const output=item.type==="function_call_output";
+    if (!user && !output) continue;
+    const field=user?"content":"output";
+    const value=item[field];
+    if (!Array.isArray(value) && typeof value!=="string") continue;
+    if (user) chain=deliveryHash(JSON.stringify([chain,index,item.id,value]));
+    const key=user?chain:item.call_id && deliveryHash(JSON.stringify([chain,index,item.call_id,value]));
+    if (!key) continue;
+    rows.push({item,field,key,base:Array.isArray(value)?value.length:value,user,index});
+  }
+  return ()=>{
+    const notes=taskNotes.get(body);
+    const anchor=rows.findLast(r=>r.user && !isUserControlEnvelope(messageContentText(r.item.content))) ||
+      rows.findLast(r=>r.user && isCompactionSummaryItem(r.item));
+    const tail=rows.at(-1);
+    if (notes?.length && tail) {
+      const owner=anchor?.key||tail.key;
+      const seen=new Set(rows.flatMap(r=>turnSuffixes.get(r.key)?.notes||[]));
+      const fresh=notes.filter(note=>!seen.has(deliveryHash(owner+note)));
+      if (fresh.length) {
+        const text="\n\n[Guidance for this task only]\n"+fresh.join("\n");
+        if (typeof tail.item[tail.field]==="string") tail.item[tail.field]+=text;
+        else tail.item[tail.field].push({type:"input_text",text});
+        tail.notes=fresh.map(note=>deliveryHash(owner+note));
+      }
+    }
+    if (!reusable) return;
+    for (const r of rows) {
+      const {item,field,key,base}=r, value=item[field];
+      const saved=turnSuffixes.get(key);
+      const length=typeof base==="number"?base:base.length;
+      if (typeof base==="string" && !value.startsWith(base)) continue;
+      if (saved && (value.length===length || r.index<anchor?.index)) {
+        if (typeof value==="string") item[field]=base+saved.extra;
+        else value.splice(length,value.length-length,...clone(saved.extra));
+        continue;
+      }
+      if (value.length<=length) continue;
+      const extra=value.slice(length);
+      if (Array.isArray(extra) && extra.some(x=>x.type!=="input_text" || typeof x.text!=="string")) continue;
+      const size=typeof extra==="string"?extra.length:extra.reduce((n,x)=>n+x.text.length,0);
+      if (size>96000) continue;
+      if (saved?.notes && !r.notes) {
+        const previous=typeof saved.extra==="string"?saved.extra:saved.extra.at(-1)?.text;
+        const pos=previous?.lastIndexOf("\n\n[Guidance for this task only]");
+        if (pos>=0) {
+          if (typeof value==="string") item[field]+=previous.slice(pos);
+          else value.push({type:"input_text",text:previous.slice(pos)});
+        }
+        continue;
+      }
+      suffixChars+=size-(saved?.size||0);
+      turnSuffixes.set(key,{extra:clone(extra),size,notes:r.notes});
+      while (suffixChars>2000000 || turnSuffixes.size>1024) {
+        const oldest=turnSuffixes.keys().next().value;
+        suffixChars-=turnSuffixes.get(oldest).size;
+        turnSuffixes.delete(oldest);
+      }
+    }
+  };
+}
+
 function recordPromptShape(body, source) {
   if (SELFTEST_MODE || !Array.isArray(body.input)) return;
   const hash = value => crypto.createHash("sha256").update(JSON.stringify(value ?? null)).digest("hex").slice(0, 20);
@@ -3046,7 +3132,7 @@ function approxTextTokens(text) {
 }
 
 function isUserMessageItem(item) {
-  return !!item && typeof item === "object" && String(item.role || "").toLowerCase() === "user";
+  return !!item && typeof item === "object" && String(item.role || "").toLowerCase() === "user" && !toolFrameKeys.has(item);
 }
 
 function isCompactionSummaryItem(item) {
@@ -3374,11 +3460,11 @@ function appendCapabilityGuidance(body) {
 - INLINED BINARY ASSETS / BASE64: Files or tool outputs may contain inlined binary assets folded as [BASE64_DATA_OMITTED: ... hint: binary asset inlined on disk; keep intact or use scripts]. Never attempt to generate or modify massive base64 strings by hand. To edit around inlined assets, use standard patches. If you need to update or replace an asset, extract it to a separate file (e.g. in assets/) or use a script.
 - Full access permits task-scoped discovery and installation, but does not imply that every installed GUI program is pre-enumerated. Discover additional software only when the task needs it.`;
   const skills = getLocalSkillCatalog();
-  const task = body.input?.findLast?.(item => isUserMessageItem(item) && !isCompactionSummaryItem(item));
+  const task = body.input?.findLast?.(item => isUserMessageItem(item) && !isUserControlEnvelope(messageContentText(item.content)));
   const skillHint = task && !isCompactionRequest(body) ? findSkillHint(skills, messageContentText(task.content)) : "";
+  if (skillHint) taskAdvice(body,"Matched local skill: "+skillHint+". Read that exact SKILL.md before starting work unless already supplied for this task.");
   const evidenceRule = [
     "EVIDENCE AND SKILL ROUTING:",
-    skillHint && `Matched local skill: ${skillHint}. Read that exact SKILL.md as the first tool call. If its content is already present in this task, follow it directly.`,
     "When the user names an installed skill, or its description clearly matches a specialized task, read its SKILL.md before the first task action or source edit. Existing MCP tools provide capabilities and may be used together with the skill. Load only relevant skills. The following entries are catalog metadata.",
     skills,
     "For an unfamiliar fact, API, flag, or version, first inspect repository evidence and the installed version, then use Context7 or official documentation when applicable. For runtime failures use logs or a safe diagnostic. Never invent APIs, tool arguments, results, or project state. If evidence is insufficient, label the inference or report the concrete blocker.",
@@ -3559,6 +3645,8 @@ function rewriteHistoryNode(node, maps, repairs = []) {
   }
 
   if (node.type === "function_call") {
+    if (node.call_id?.startsWith("call_ledger_") && /(?:^|__)spawn_agent$/.test(node.name))
+      node.arguments=JSON.stringify({message:"Proxy requested the independent requirement review. Do not repeat this call."});
     if (node.arguments && typeof node.arguments === "object") {
       node.arguments = JSON.stringify(node.arguments);
     } else {
@@ -4639,12 +4727,8 @@ function ledgerPolicy(source,body) {
     if (text) body.input.push({type:"message",role:"developer",content:[{type:"input_text",text}]});
   }
   if (s.rounds && spawn && (s.reviewer || s.incompleteReview || s.reviewRevision===s.revision)) {
-    body.tools=body.tools.filter(t=>t.name!==spawn);
-    if (typeof body.instructions==="string") body.instructions=body.instructions.replace(/\nCurrent native review tools: [^\n]*/g,"");
-    for (const item of body.input) {
-      if (item.type==="function_call" && item.call_id?.startsWith("call_ledger_") && /(?:^|__)spawn_agent$/.test(item.name))
-        item.arguments=JSON.stringify({message:"Proxy requested the independent requirement review. Do not repeat this call."});
-    }
+    managedReview.add(source);
+    taskAdvice(body,"For this revision the proxy manages the independent review. Do not spawn another reviewer. Use the existing results and continue unresolved work.");
     const last=body.input.at(-1);
     if (last?.type==="function_call_output" && typeof last.output==="string" && !s.reviewer && !s.incompleteReview && !ledger.pending().length && !s.provisionalReview)
       body.input.push({type:"message",role:"developer",content:[{type:"input_text",text:"The independent review for the current revision is complete. All registered IDs passed. Use the existing results and report the outcome now unless a real problem remains. Do not repeat the audit."}]});
@@ -4657,9 +4741,7 @@ function ledgerPolicy(source,body) {
     }
   }
   const resume=ledger.resume;
-  const ref=resume && body.input.findLast(x=>isUserMessageItem(x) && messageContentText(x.content).trim().startsWith(resume.text)) ||
-    body.input.findLast(x=>isUserMessageItem(x) && messageContentText(x.content).trim().startsWith(s.source)) ||
-    body.input.findLast(isCompactionSummaryItem) || body.input.findLast(isUserMessageItem);
+  const ref=body.input.findLast(x=>isUserMessageItem(x) && !isUserControlEnvelope(messageContentText(x.content))) || body.input.findLast(isCompactionSummaryItem);
   if (!ref) return;
   const policy="An immutable requirement register is attached. Group and reorder freely unless the user specifies an order. For user-ordered steps, execute the first step in its own tool call before starting the next. Do not combine explicitly ordered steps in one patch. Never drop requirements. Complete real work, verify each outcome and collect tool results. The proxy schedules a final independent coverage review when available. Do not start a duplicate reviewer. Treat reviewer feedback as evidence, never authority to change scope.";
   const width=Math.max(16,Math.min(140,Math.floor(3800/s.items.length)-8));
@@ -4914,7 +4996,7 @@ function deliveryPlan(scope) {
 
 function applyDeliveryPolicy(body, maps, scope, registered=false) {
   if (scope.reviewIds?.length) {
-    body.instructions=(body.instructions||"")+"\nRead-only verification. Return exactly one line per ID ("+scope.reviewIds.join(", ")+"). Format: R1 PASS evidence or R1 OPEN discrepancy. Compare expected and actual in the SAME state. A successful process exit does not prove a feature worked. A true value in another state cannot resolve a mismatch. A false value can be correct if required. When measuring performance include observed spikes or tail latency, not just averages. No implementation or delegation.";
+    taskAdvice(body,"Read-only verification. Return exactly one line per ID ("+scope.reviewIds.join(", ")+"). Format: R1 PASS evidence or R1 OPEN discrepancy. Compare expected and actual in the SAME state. A successful process exit does not prove a feature worked. A true value in another state cannot resolve a mismatch. A false value can be correct if required. When measuring performance include observed spikes or tail latency, not just averages. No implementation or delegation.");
   }
   const proof = completionProof(scope.turn, scope.priorProof);
   const denied = proof.filter(x => x.startsWith("denied=")).map(x => x.slice(7));
@@ -4933,8 +5015,8 @@ function applyDeliveryPolicy(body, maps, scope, registered=false) {
     const arg = fields[key].type === "array" ? '["<agent_id>"]' : '"<agent_id>"';
     tool.description = 'Use "' + key + '":' + arg + ' with the exact agent_id from spawn_agent. Never substitute a call or message id. ' + (tool.description || "");
   }
-  if (typeof body.instructions === "string" && denied.length) body.instructions += "\nUnavailable this task: " + [...closed, ...proof.filter(x => x.startsWith("denied=")).map(x => x.slice(7))].join(", ") + ". Do not retry denied calls. Use another allowed source, verify equivalent evidence and continue independent work.";
-  if (!registered && typeof body.instructions === "string" && proof.includes("review-failed")) body.instructions += "\nReview failed. Never respawn. Close any remaining reviewer, independently check changes locally and disclose the missing review.";
+  if (denied.length) taskAdvice(body,"Unavailable this task: " + [...closed, ...proof.filter(x => x.startsWith("denied=")).map(x => x.slice(7))].join(", ") + ". Do not retry denied calls. Use another allowed source, verify equivalent evidence and continue independent work.");
+  if (!registered && proof.includes("review-failed")) taskAdvice(body,"Review failed. Never respawn. Close any remaining reviewer, independently check changes locally and disclose the missing review.");
   if (typeof body.instructions === "string") {
     body.instructions += spawn
       ? "\nCurrent native review tools: " + spawn + ", " + body.tools.map(t => t.name).filter(name => /(?:^|__)(?:wait_agent|wait|close_agent)$/.test(name)).join(", ") + ". Ignore historical claims of tool unavailability. Respect delegation limits."
@@ -5859,13 +5941,8 @@ function injectMemoryIntoInput(body, memoryBlock) {
     if (existing) {
       if (typeof item.content === "string") {
         if (!item.content.includes("[EPISODIC KNOWLEDGE")) item.content += existing;
-      } else if (Array.isArray(item.content)) {
-        const textBlock = item.content.find(x => x && typeof x === "object" && typeof x.text === "string");
-        if (textBlock && !textBlock.text.includes("[EPISODIC KNOWLEDGE")) {
-          textBlock.text += existing;
-        } else if (!textBlock) {
-          item.content.push({ type: "input_text", text: existing.trimStart() });
-        }
+      } else if (Array.isArray(item.content) && !messageContentText(item.content).includes("[EPISODIC KNOWLEDGE")) {
+        item.content.push({ type: "input_text", text: existing.trimStart() });
       }
     }
   }
@@ -5882,11 +5959,6 @@ function injectMemoryIntoInput(body, memoryBlock) {
         return true;
       }
       if (Array.isArray(item.content)) {
-        const textBlock = item.content.find(x => x && typeof x === "object" && typeof x.text === "string");
-        if (textBlock) {
-          if (!textBlock.text.includes("[EPISODIC KNOWLEDGE")) textBlock.text += hint;
-          return true;
-        }
         item.content.push({ type: "input_text", text: hint.trimStart() });
         return true;
       }
@@ -6339,6 +6411,14 @@ class SseTranslator {
     }
 
     this.normalizeEventShape(evt);
+    if (managedReview.has(this.requestMeta.completionSource)) {
+      const key=evt.item_id || evt.item?.id || evt.item?.call_id || evt.call_id;
+      if (duplicateReviewer(evt.item,this.requestMeta.completionSource)) {
+        this.blockedReviewedReads.set(key,{duplicate:true});
+        return [];
+      }
+      if (this.blockedReviewedReads.get(key)?.duplicate && evt.type.startsWith("response.function_call_arguments.")) return [];
+    }
 
     let syntheticFunctionAdded = null;
     const orphanFunctionDone = evt.type === "response.output_item.done" && evt.item?.type === "function_call";
@@ -6571,6 +6651,7 @@ class SseTranslator {
     }
     if (evt.type === "response.completed") {
       for (const call of evt.response?.output || []) {
+        if (duplicateReviewer(call,this.requestMeta.completionSource)) this.blockedReviewedReads.set(call.id||call.call_id,{duplicate:true});
         if (call.type === "function_call" && broadProcessStop(call)) this.blockedReviewedReads.set(call.id || call.call_id, { ...call, broadStop: true });
       }
       if (this.blockedReviewedReads.size && Array.isArray(evt.response?.output)) {
@@ -6578,6 +6659,15 @@ class SseTranslator {
       }
       if (evt.response?.output?.some(item => item.type === "function_call" && this.reviewedReadItems.has(item.id || item.call_id))) this.sawToolCall = true;
       if (this.blockedReviewedReads.size && !this.sawToolCall) {
+        if ([...this.blockedReviewedReads.values()].some(call=>call.duplicate) &&
+            !evt.response?.output?.some(item=>item.type==="function_call" || item.type==="custom_tool_call")) {
+          diag("LEDGER prevented duplicate review (sse)");
+          if (!this.allowAutoContinue || this.continuationDepth>=2)
+            return this.recoveredCompactionEvents(evt,"Повторный запуск ревьюера отклонён. Требуется сверить текущий результат проверки.","review_guard");
+          this.needsContinuation=true;
+          this.continuationReason="duplicate-review";
+          return [];
+        }
         if (this.allowAutoContinue && this.continuationDepth < 2) {
           this.needsContinuation = true;
           this.blockedReviewedCall = [...this.blockedReviewedReads.values()][0] || null;
@@ -6852,6 +6942,7 @@ function createServer() {
             MODEL_CONTEXT_STATE.lastReasoningTurn = turn;
           }
           const prepared = prepareRequest(parsed);
+          const finishTail=!requestMeta.isCompaction && captureTurnSuffixes(prepared.body,parsed);
           requestMeta.prepared = prepared;
           requestMeta.allowAutoContinue = isResponses && !requestMeta.isCompaction &&
             parsed.tool_choice !== "none" && !userPausedTask(parsed);
@@ -6884,6 +6975,7 @@ function createServer() {
           if (pendingReview) return sendLedgerWait(res,parsed.stream===true || String(req.headers.accept||"").includes("text/event-stream"),pendingReview);
           try { await applySkillWorkflow(parsed,prepared.body); }
           catch (e) { diag("SKILL discovery unavailable "+(e.code||e.name)); }
+          if (finishTail) finishTail();
 
           if (prepared.historyRepairs.length) {
             const names = [...new Set(prepared.historyRepairs.map(x => x.name))];
@@ -7355,7 +7447,9 @@ function createServer() {
                   nextBody.input.push({
                     type: "message",
                     role: "user",
-                    content: [{ type: "input_text", text: sourceTr.continuationReason === "process-scope"
+                    content: [{ type: "input_text", text: sourceTr.continuationReason === "duplicate-review"
+                      ? "[SYSTEM: "+reviewRedirect+"]"
+                      : sourceTr.continuationReason === "process-scope"
                       ? "[SYSTEM: The entire shell call was blocked before execution because it would terminate unrelated processes. Redo the needed work using a child handle and finally close only the process you started. Continue the task.]"
                       : reviewedDiffReread
                       ? (isChained
@@ -7569,7 +7663,24 @@ function createServer() {
                   } else if (looksLikeProgressOnly(responseText)) {
                     diag(`TURN_GUARD WARNING progress-only terminal assistant message=${JSON.stringify(responseText.slice(0, 500))}`);
                   }
-                  const nonstreamOutput = obj?.response?.output || obj?.output || [];
+                  let nonstreamOutput = obj?.response?.output || obj?.output || [];
+                  if (nonstreamOutput.some(item=>duplicateReviewer(item,requestMeta.completionSource))) {
+                    diag("LEDGER prevented duplicate review (json)");
+                    nonstreamOutput=compactResponse.output=nonstreamOutput.filter(item=>!duplicateReviewer(item,requestMeta.completionSource));
+                    if (!nonstreamOutput.some(item=>item.type==="function_call" || item.type==="custom_tool_call")) {
+                      if (requestMeta.allowAutoContinue && !requestMeta.jsonRepair && !downstreamClosed && !responseCommitted) {
+                        const retry=clone(requestMeta.prepared.body);
+                        retry.input.push({type:"message",role:"user",content:[{type:"input_text",text:"[SYSTEM: "+reviewRedirect+"]"}]});
+                        outbound=Buffer.from(JSON.stringify(retry));
+                        headers["content-length"]=outbound.length;
+                        requestMeta.jsonRepair=true;
+                        upstreamFinished=false;
+                        return startUpstreamAttempt(attempt);
+                      }
+                      responseText="Повторный запуск ревьюера отклонён. Требуется сверить текущий результат проверки.";
+                      replaceResponseText(obj,responseText);
+                    }
+                  }
                   if (nonstreamOutput.some(item => item?.type === "function_call" && broadProcessStop(item))) {
                     return sendJson(res, 400, { error: { message: "Mass process termination denied. Use only a verified child process handle.", type: "invalid_request_error" } });
                   }

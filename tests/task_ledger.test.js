@@ -21,7 +21,7 @@ function load() {
   instance.filename=filename;
   instance.paths=Module._nodeModulePaths(path.dirname(filename));
   instance._compile(source.slice(0,source.lastIndexOf('if (process.argv.includes("--selftest"))'))+
-    "module.exports={recentProgressEvidence,allowLedgerRetry,deliveryReport,saveCheckpoint,updateCheckpointSummary,ledgerWait,sendLedgerWait,completionProof,ledgers,trackRequirements,ledgerPolicy,ledgerDecision,prepareRequest,SseTranslator,buildCompactionContinuity,buildCompactionRecoverySummary}",filename);
+    "module.exports={captureTurnSuffixes,taskAdvice,duplicateReviewer,recentProgressEvidence,allowLedgerRetry,deliveryReport,saveCheckpoint,updateCheckpointSummary,ledgerWait,sendLedgerWait,completionProof,ledgers,trackRequirements,ledgerPolicy,ledgerDecision,prepareRequest,SseTranslator,buildCompactionContinuity,buildCompactionRecoverySummary}",filename);
   return instance.exports;
 }
 const file=path.join(root,"attachments","test-id","pasted-text.txt");
@@ -378,7 +378,7 @@ test("duplicated IDs never certify work and trigger only one fresh independent a
   assert.equal(end.tr.continuationReason,"delivery-review");
 });
 
-test("do not replay a proxy review as a model tool while verifying, preserve other tools and new tasks",()=>{
+test("stable reviewer catalog prevents duplicate calls while allowing a fresh task",()=>{
   const api=load();
   const body=input=>make(input,"replay");
   const input=[user("Реализуй изменения\n1. Добавь экспорт\n2. Добавь импорт\n3. Проверь ошибки"),...edit("start")];
@@ -388,18 +388,82 @@ test("do not replay a proxy review as a model tool while verifying, preserve oth
     const b=body(items);
     api.trackRequirements(b);
     const prepared=api.prepareRequest(b);
+    const finish=api.captureTurnSuffixes(prepared.body,b);
     api.ledgerPolicy(b,prepared.body);
-    return prepared.body;
+    finish();
+    return {...prepared.body,source:b,maps:prepared.maps};
   };
   const reviewing=prepare(pending);
-  assert.ok(!reviewing.tools.some(t=>t.name==="spawn_agent"));
+  assert.ok(reviewing.tools.some(t=>t.name==="spawn_agent"));
   assert.ok(reviewing.tools.some(t=>t.name==="exec_command"));
   assert.ok(reviewing.tools.some(t=>t.name==="close_agent"));
   assert.doesNotMatch(JSON.stringify(reviewing.input),/Independently compare actual files/);
   const completed=ledger.pending().map(r=>r.id+" PASS verified by tests").join("\n");
   const done=[...pending,...pair("done","close_agent",{target:"critic"},{previous_status:{completed}})];
-  assert.ok(!prepare(done).tools.some(t=>t.name==="spawn_agent"));
-  assert.ok(prepare([...done,user("Исправь другую программу")]).tools.some(t=>t.name==="spawn_agent"));
+  const completedBody=prepare(done);
+  const fresh=prepare([...done,user("Исправь другую программу")]);
+  assert.deepEqual(completedBody.tools,fresh.tools);
+  assert.equal(completedBody.instructions,fresh.instructions);
+  assert.deepEqual(fresh.input.slice(0,reviewing.input.length),reviewing.input);
+  assert.doesNotMatch(JSON.stringify(fresh.input),/Independently compare actual files/);
+  const item={type:"function_call",id:"fc_x",call_id:"call_x",name:"spawn_agent",arguments:"{}"};
+  assert.equal(api.duplicateReviewer(item,fresh.source),false);
+  for (const active of [reviewing,completedBody]) {
+    assert.ok(api.duplicateReviewer(item,active.source));
+    const tr=new api.SseTranslator(active.maps,{completionSource:active.source,allowAutoContinue:true});
+    for (const evt of [{type:"response.output_item.added",item},{type:"response.function_call_arguments.delta",item_id:item.id,delta:"{}"},
+      {type:"response.output_item.done",item},{type:"response.completed",response:{status:"completed",output:[item]}}])
+      assert.deepEqual(tr.translate("data: "+JSON.stringify(evt)),[]);
+    assert.equal(tr.continuationReason,"duplicate-review");
+  }
+});
+
+test("real user anchors keep their guidance across tool screenshots and later turns only in the same thread",()=>{
+  const api=load();
+  const prepare=(input,thread,note)=>{
+    const source=make(input,thread);
+    const {body}=api.prepareRequest(source);
+    const finish=api.captureTurnSuffixes(body,source);
+    if (note) api.taskAdvice(body,note);
+    finish();
+    return body;
+  };
+  const start=[user("Inspect the view")];
+  const before=prepare(start,"frame","earlier hint");
+  const photo=pair("photo","take_screenshot",{},"");
+  photo[1].output=[{type:"input_image",image_url:"data:image/png;base64,AAAA"}];
+  const during=prepare([...start,...photo],"frame","earlier hint");
+  assert.deepEqual(during.input[0],before.input[0]);
+  assert.equal(during.input.at(-1).content.at(-1).type,"input_image");
+  assert.equal((JSON.stringify(during.input).match(/earlier hint/g)||[]).length,1);
+  const after=prepare([...start,...photo,user("New task")],"frame","next hint");
+  assert.deepEqual(after.input.slice(0,-1),during.input);
+  assert.match(JSON.stringify(after.input.at(-1)),/next hint/);
+  assert.equal(after.instructions,before.instructions);
+  assert.doesNotMatch(JSON.stringify(prepare(start,"other").input),/earlier hint/);
+  assert.doesNotMatch(JSON.stringify(prepare([user("Changed")],"frame").input),/earlier hint/);
+});
+
+test("partial hint replay keeps prior task text but never reuses guidance for a changed result",()=>{
+  const api=load();
+  for (const array of [false,true]) {
+    const render=(next,result)=>{
+      const body=make([user(array?[{type:"input_text",text:"A"}]:"A"),...pair("a","exec_command",{},result)],"partial-"+array);
+      if (next) body.input.push(user("B"));
+      const finish=api.captureTurnSuffixes(body,body);
+      const first=body.input[0];
+      for (const text of next?["prompt"]:["journal","prompt","register"]) {
+        if (array) first.content.push({type:"input_text",text});
+        else first.content+=text;
+      }
+      if (!next) api.taskAdvice(body,"first hint");
+      finish();
+      return body.input;
+    };
+    const original=render(false,"old");
+    assert.deepEqual(render(true,"old").slice(0,-1),original);
+    assert.equal(render(true,"changed")[2].output,"changed");
+  }
 });
 
 const rootBrief=label=>user("Реализуй "+label+"\n1. Добавь экспорт\n2. Добавь импорт\n3. Проверь ошибки");

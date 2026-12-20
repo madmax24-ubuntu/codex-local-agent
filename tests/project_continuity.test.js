@@ -184,6 +184,8 @@ test("project plan, reviewer, tools and cold memory survive repeated compactions
     await request([environment(cwd), relatedTask, ...attempt(4)], "fresh-thread");
     assert.deepEqual(outbound.at(-1).input.slice(0, firstRequest.input.length), firstRequest.input);
     assert.equal(outbound.at(-1).instructions, firstRequest.instructions);
+    await request([environment(cwd), relatedTask, ...attempt(4), user("Проверь шрифты.")], "fresh-thread");
+    assert.deepEqual(outbound.at(-1).input.slice(0, firstRequest.input.length), firstRequest.input);
     await request([environment(path.join(dir, "project-b")), relatedTask], "other-project");
     assert.doesNotMatch(JSON.stringify(outbound.at(-1)), /PROJECT JOURNAL/);
     async function terminal(input, reply, attempts, expectTool = false, model = "llm", attached) {
@@ -449,11 +451,13 @@ test("project plan, reviewer, tools and cold memory survive repeated compactions
       assert.match(closed,/review-failed/);
       assert.doesNotMatch(closed,/reviewer=worker-1|review-returned/);
       await request([environment(cwd),user(closed),...plan(2)],"failure",tools);
-      assert.match(outbound.at(-1).instructions,/Review failed. Never respawn/);
+      assert.doesNotMatch(outbound.at(-1).instructions,/Review failed. Never respawn/);
+      assert.match(JSON.stringify(outbound.at(-1).input),/Review failed. Never respawn/);
       assert.notEqual(outbound.at(-1).tool_choice?.name,"multi_agent_v1__spawn_agent");
       await request([environment(cwd),user("Посмотри другой проект.")],"fresh",[...tools,graph]);
       assert.ok(outbound.at(-1).tools.some(t=>t.name==="mcp__knowledge__lookup"));
       assert.doesNotMatch(outbound.at(-1).instructions,/Review failed. Never respawn/);
+      assert.doesNotMatch(JSON.stringify(outbound.at(-1).input),/Review failed. Never respawn/);
     });
     await t.test("old tool evidence is searchable across restarts without unrelated history",async () => {
       const first = await chain([root,...result("exec_command",{cmd:"inspect"},"TRACE_Q47: first evidence")],"history");
