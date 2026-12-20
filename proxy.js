@@ -4307,7 +4307,7 @@ function selectReviewTools(body, maps) {
   if (relevant.length) body.tools = relevant;
 }
 
-const { TaskLedger, attachmentText, extract: requirementParts, reviewerGone, markdownIntent, progressFile } = require("./task_ledger");
+const { TaskLedger, attachmentText, extract: requirementParts, reviewerGone, markdownIntent, progressFile, reviewFollowup, sampleCheck, sampleSummary } = require("./task_ledger");
 const ledgers = new WeakMap();
 const reviewActivity=new Map();
 const mainTaskEnabled=()=>!/^(?:0|false|no)$/i.test(process.env.CODEX_MAIN_TASK_RESTORE||"1");
@@ -4646,7 +4646,7 @@ function ledgerPolicy(source,body) {
         item.arguments=JSON.stringify({message:"Proxy requested the independent requirement review. Do not repeat this call."});
     }
     const last=body.input.at(-1);
-    if (last?.type==="function_call_output" && typeof last.output==="string" && !s.reviewer && !s.incompleteReview && !ledger.pending().length)
+    if (last?.type==="function_call_output" && typeof last.output==="string" && !s.reviewer && !s.incompleteReview && !ledger.pending().length && !s.provisionalReview)
       body.input.push({type:"message",role:"developer",content:[{type:"input_text",text:"The independent review for the current revision is complete. All registered IDs passed. Use the existing results and report the outcome now unless a real problem remains. Do not repeat the audit."}]});
   }
   if (s.regrouped) {
@@ -4675,9 +4675,83 @@ function ledgerPolicy(source,body) {
   else if (Array.isArray(ref.content)) ref.content.push({type:"input_text",text:block});
 }
 
+const treeClaim=/(?:(?:рабочее\s+)?дерево\s+(?:полностью\s+)?чисто(?:е)?|рабоч(?:ая копия|ая директория|ая папка)\s+(?:полностью\s+)?чист|(?:working (?:tree|directory)|worktree|git status)\s+(?:is\s+)?clean\b)/iu;
+
+function reportConflict(text,source,scope) {
+  const ids=scope.reviewIds;
+  let missing=[];
+  if (ids?.length) {
+    const records=Array.from(text.replaceAll("**","").matchAll(/^\s*(?:[-*]\s*)?\[?(R\d+)\]?\s*[:| -]*\s*(PASS|OPEN|FAIL|BLOCKED)\b/igm),m=>m[1].toUpperCase());
+    missing=ids.filter(id=>records.filter(r=>r===id).length!==1);
+  }
+  const clean=treeClaim.test(text) && /(?:рабоч|git\b|репозитор|коммит|working |worktree|untracked|неотслеживаем)/iu.test(text+" "+scope.request) &&
+    !/(?:не (?:могу )?(?:подтвердить|подтверждено|утверждаю)|cannot confirm|can't confirm|not confirmed)/iu.test(text);
+  const perf=/(?:без (?:фризов|просадок|рывков)|стабильн\p{L}*\s+(?:\d+\s*)?fps|no (?:stutters?|jank|spikes)|stable (?:\d+ )?fps)/iu.test(text);
+  const positive=/(?:\bPASS\b|готово|вс[её] (?:работает|проверено)|(?<!не )работает|(?<!не )воспроизводит|\w+\s*[:=]\s*true|works|all checks passed|verified|succeeded)/iu.test(text);
+  const state=ledgers.get(source)?.state;
+  if (state?.provisionalReview && positive && !/(?:предварительн|не подтверд|provisional|unconfirmed)/iu.test(text))
+    return "ревью содержит предварительный вывод. Сверь спорные пункты с фактами или укажи ограничение проверки";
+  if (!clean && !perf && !positive && !missing.length) return "";
+  const calls=new Map(), samples=[];
+  let cleanConfirmed=false;
+  for (const item of clean || !state ? scope.turn : []) {
+    if (item.type==="custom_tool_call" && item.name==="apply_patch") cleanConfirmed=false;
+    if (item.type==="function_call") {
+      if (item.name==="apply_patch") cleanConfirmed=false;
+      calls.set(item.call_id,item);
+    }
+    if (item.type!=="function_call_output") continue;
+    const call=calls.get(item.call_id);
+    if (!call) continue;
+    const name=String(call.name).split("__").at(-1);
+    const shell=/^(?:exec_command|shell_command)$/.test(name);
+    if (!shell && !/(?:monitor|test|verify|validate|evaluate|run_js)/i.test(name)) continue;
+    let a=call.arguments;
+    try { if (typeof a==="string") a=JSON.parse(a); } catch { continue; }
+    const cmd=String(a?.cmd||a?.command||"").replace(/^(?:cd|Set-Location)\s+[^;\n]+;\s*/i,"").trim();
+    if (clean && shell && /\bgit(?:\.exe)?\s+status\b/i.test(cmd)) {
+      const out=toolOutputText(item);
+      const data=out.replace(/^[\s\S]*?^Output:\s*/m,"").replace(/^Exit code:\s*0\s*$/im,"").trim();
+      const full=/^git(?:\.exe)?\s+status(?:\s+(?:-s|--short|--porcelain(?:=v[12])?|-uall|--untracked-files=all))*\s*$/i.test(cmd);
+      cleanConfirmed=full && passedExit(out) && (!data && /(?:--short|--porcelain|\s-s)\b/.test(cmd) || /nothing to commit, working tree clean/i.test(data));
+    }
+    if (!state && (positive || perf || missing.length)) sampleCheck(samples,name,a,toolOutputText(item));
+  }
+  if (clean && !cleanConfirmed) return "чистота рабочего дерева не подтверждена. Проверь git status --porcelain -uall без фильтров, если это разрешено. Иначе сообщи только о проверенных файлах. Не придумывай имена скрытых файлов, не удаляй и не добавляй файлы ради чистого статуса";
+  const measured=state?.samples||samples;
+  const signals=sampleSummary(measured);
+  if (missing.length) return "не все запрошенные ID получили однозначную оценку ("+missing.slice(0,12).join(", ")+"). Верни по одной строке для каждого из "+ids.join(", ")+". Формат R1 PASS доказательство или R1 OPEN расхождение. Сравни каждое требование только с его сценарием. "+measured.slice(-4).map(x=>x.phase+" "+x.detail).join(" | ").slice(0,450);
+  if (perf && /(?:janks|spikes)=[1-9]/.test(signals) && !/(?:p9[59]|janks?\s*[:=]|spikes?\s*[:=]|скачк|выброс)/iu.test(text))
+    return "заявление о плавности расходится с измерением. Укажи задержки и условия замера, не делай вывод о другом оборудовании. "+signals;
+  if (positive && signals && !/(?:ожидаемо|expected false|не подтверд|не сработал|не воспроизвод|не удалось|ограничение|inconclusive|not verified)/iu.test(text)) {
+    for (const line of text.split("\n").filter(x=>!/\b(?:OPEN|FAIL|BLOCKED)\b/i.test(x))) {
+      for (const m of line.matchAll(/\b([a-z][\w.-]*)\s*[:=]\s*true\b/gi)) {
+        const key=m[1].toLowerCase();
+        const matches=measured.filter(x=>x.detail.toLowerCase().split(" ").some(f=>f.startsWith(key+"=") || f.includes("."+key+"=")));
+        const scoped=matches.filter(x=>x.phase && line.includes(x.phase));
+        const relevant=scoped.length?scoped:matches;
+        if (relevant.length && relevant.every(x=>x.detail.toLowerCase().includes(key+"=false") && !x.detail.toLowerCase().includes(key+"=true")))
+          return "результат расходится с измерением. Сопоставь фактические значения и ожидаемые для одного и того же сценария. "+signals;
+      }
+    }
+    for (const [field,topic] of [["playing",outcomeAreas.sound],["connected",/подключ|соединен|connected|connection/iu],["healthy",/работоспособ|healthy|health check/iu]]) {
+      if (signals.includes(field+"=false") && topic.test(text) && !text.toLowerCase().includes(field+"=false") &&
+          !measured.some(x=>x.detail.includes(field+"=false") && text.split("\n").some(line=>/\b(?:OPEN|FAIL|BLOCKED)\b/i.test(line) && (x.phase && line.includes(x.phase) || topic.test(line)))))
+        return "сверь заявленный результат с состоянием во время проверки. Успешный код выхода сам по себе недостаточен. Проверь тот же сценарий или поясни ожидаемый результат и ограничения. "+signals;
+    }
+  }
+  return "";
+}
+
 function ledgerDecision(source,text,maps) {
   const ledger=ledgers.get(source);
-  if (!ledger || !text?.trim() || userPausedTask(source) || source.tool_choice && source.tool_choice!=="auto") return null;
+  if (!Array.isArray(source?.input) || !text?.trim() || userPausedTask(source) || source.tool_choice && source.tool_choice!=="auto") return null;
+  if (!ledger) {
+    const scope=deliveryScope(source);
+    if (needsUserDecision(text,scope.request)) return null;
+    const conflict=reportConflict(text,source,scope);
+    return conflict && !unfinishedDelivery(text,source,[])?{gap:"report evidence: "+conflict}:null;
+  }
   const s=ledger.state;
   const scope=deliveryScope(source);
   if (scope.readOnly || reviewDeferred(scope) || needsUserDecision(text,scope.request)) return null;
@@ -4709,6 +4783,8 @@ function ledgerDecision(source,text,maps) {
   if (!open.length && !s.reviewer && !active) {
     if (checks.length) return {gap:checks.join("; ")};
     if (outstandingOutcome(text)) return {gap:"partial implementation reported: verify the outstanding requirement before finalizing"};
+    const conflict=reportConflict(text,source,scope);
+    if (conflict) return {gap:"report evidence: "+conflict};
     ledger.finish();
     return {done:true};
   }
@@ -4743,6 +4819,7 @@ function ledgerRetryLimit(s) {
 
 function allowLedgerRetry(source,decision) {
   if (!decision?.gap) return false;
+  if (decision.gap.startsWith("report evidence:")) return allowReview(source,["report evidence:"],"");
   const ledger=ledgers.get(source),s=ledger.state;
   if (s.missing || (s.nudges??s.attempts)>=ledgerRetryLimit(s)) return false;
   s.nudges=(s.nudges??s.attempts)+1;
@@ -4836,6 +4913,9 @@ function deliveryPlan(scope) {
 }
 
 function applyDeliveryPolicy(body, maps, scope, registered=false) {
+  if (scope.reviewIds?.length) {
+    body.instructions=(body.instructions||"")+"\nRead-only verification. Return exactly one line per ID ("+scope.reviewIds.join(", ")+"). Format: R1 PASS evidence or R1 OPEN discrepancy. Compare expected and actual in the SAME state. A successful process exit does not prove a feature worked. A true value in another state cannot resolve a mismatch. A false value can be correct if required. When measuring performance include observed spikes or tail latency, not just averages. No implementation or delegation.";
+  }
   const proof = completionProof(scope.turn, scope.priorProof);
   const denied = proof.filter(x => x.startsWith("denied=")).map(x => x.slice(7));
   const closed = proof.filter(x => x.startsWith("closed=")).map(x => x.slice(7));
@@ -5106,6 +5186,12 @@ function deliveryScope(body) {
   let request = index >= 0 ? messageContentText(items[index].content).trim()
     : current.match(/^- LATEST USER UPDATE: (.+)$/m)?.[1] || previousCheckpointTask(body);
   const primary = primaryTaskText(markdownIntent(request));
+  const idsFrom=s=>[...new Set((s.match(/\bR\d+\b/gi)||[]).map(id=>id.toUpperCase()))].slice(0,120);
+  const auditIds=request.match(/^Read-only review\. Do not edit or delegate[\s\S]*Required output IDs in order, exactly once each: ([R\d, ]+)$/i)?.[1];
+  if (reviewFollowup(request) || isContinuationOnlyUserUpdate(request) && items.slice(0,index).filter(isUserMessageItem)
+      .map(x=>messageContentText(x.content).trim()).filter(t=>!isUserControlEnvelope(t) && !isContinuationOnlyUserUpdate(t))
+      .slice(-1).some(t=>reviewFollowup(t) || /^Read-only review\. Do not edit or delegate/i.test(t)))
+    return {request,readOnly:true,attachment:false,implementation:false,large:false,correction:false,current,accepted:[],turn:items.slice(index+1),index,priorProof:[],reviewIds:idsFrom(request)};
   const replacesPreview = substantiveCorrection(request) && previewRequest(items.slice(0, Math.max(0, index))
     .filter(isUserMessageItem).map(item => messageContentText(item.content).trim())
     .findLast(text => text && !isUserControlEnvelope(text) && !isContinuationOnlyUserUpdate(text)) || previousCheckpointTask(body));
@@ -5135,7 +5221,7 @@ function deliveryScope(body) {
     (request.match(/(?:^|\s)\d+[.)]\s/g) || []).length >= 3);
   const priorProof = index < 0 ? checkpointProof(sections.get("STATE SNAPSHOT")) : [];
   const accepted = index < 0 ? (sections.get("STATE SNAPSHOT") || "").match(/^- OUTCOME CHECKS: (.+)$/m)?.[1].split(",").filter(x => Object.hasOwn(outcomeAreas, x) || /^checked=[0-9a-f]{24}$/.test(x) || /^used=[a-z][\w-]{0,80}$/i.test(x)) : [];
-  return { request, readOnly, attachment, implementation, large, correction, current, accepted, turn: items.slice(index + 1), index, priorProof };
+  return { request, readOnly, attachment, implementation, large, correction, current, accepted, turn: items.slice(index + 1), index, priorProof,reviewIds:auditIds?idsFrom(auditIds):undefined };
 }
 
 function missingChecks(scope, proof) {
@@ -5229,11 +5315,29 @@ function shouldAuditDelivery(text, body) {
   return !!calls[0].call_id && allowReview(body, [], "", calls[0].call_id);
 }
 
+function measuredFrameNote(text,body) {
+  if (!Array.isArray(body?.input) || !/\bfps\b/i.test(text) || /p9[59]|janks?|spikes?|скачк|выброс/iu.test(text)) return "";
+  const turn=deliveryScope(body).turn;
+  const call=turn.findLast(x=>x.type==="function_call" && /(?:^|__)perf_monitor$/.test(x.name));
+  const result=call?.call_id && turn.findLast(x=>x.type==="function_call_output" && x.call_id===call.call_id);
+  if (!result) return "";
+  const samples=[];
+  sampleCheck(samples,"perf_monitor",{},toolOutputText(result));
+  const detail=sampleSummary(samples);
+  const avg=detail.match(/\bavgFps=(\d+(?:\.\d+)?)/)?.[1];
+  if (!avg || !text.replace(/(\d),(\d)/g,"$1.$2").match(/\d+(?:\.\d+)?/g)?.includes(avg)) return "";
+  return "\n\nЗамер perf_monitor — "+detail+".";
+}
+
 function deliveryReport(text, body, gaps) {
   if (hasMalformedToolMarkup(text)) return "Модель вернула текст вместо вызова инструмента. Этот вызов не выполнен, завершение задачи не подтверждено.";
   const report = qualifyCompletionClaims(text, body);
+  if (gaps.length===1 && gaps[0].startsWith("report evidence: чистота рабочего дерева") && treeClaim.test(report)) {
+    const rest=report.split(/(?<=[.!?;])\s+|\n+/).filter(line=>!treeClaim.test(line)).join("\n").trim();
+    return (rest?rest+"\n\n":"")+"Полная чистота рабочего дерева не подтверждена. Нет однозначного результата git status с учётом неотслеживаемых файлов.";
+  }
   gaps = gaps.filter(gap => !gap.startsWith("requirements not accounted"));
-  if (!gaps.length) return report;
+  if (!gaps.length) return report+measuredFrameNote(report,body);
   if (gaps.some(gap=>gap.startsWith("ledger open:"))) {
     const open=ledgers.get(body)?.pending() || [];
     const next=open.find(r=>r.status==="open" && r.evidence) || open[0];
@@ -5242,6 +5346,7 @@ function deliveryReport(text, body, gaps) {
       (report && !/R\d+\s*[,;\s]\s*R\d+|R\d+\s*[-–—]\s*R\d+/.test(report) && !/^готово[.!]?$/iu.test(report.trim())?"\n\n**Предварительный отчёт модели**\n\n"+report:"");
   }
   const details = [...new Set(gaps.map(gap => {
+    if (gap.startsWith("report evidence:")) return gap.slice(17).split(".")[0];
     if (gap.startsWith("review interrupted:")) return "повторная независимая проверка (субагент закрылся без результата)";
     if (gap.startsWith("ledger open:")) return "оставшиеся пункты задания";
     if (gap.startsWith("attachment unavailable")) return "содержимое вложения";

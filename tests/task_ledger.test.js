@@ -43,6 +43,69 @@ const send=(api,body,text="Готово. Остальное вне подтве�
   ]}})).map(line=>JSON.parse(line.slice(5)));
   return {events,tr,ledger:api.ledgers.get(body),call:events.at(-1)?.response?.output?.find(x=>x.type==="function_call")};
 };
+test("follow-up review remains read only without suppressing a later implementation",()=>{
+  const api=load();
+  for (const follow of ["Продолжи ревью: проверь оставшиеся ID и верни итог PASS/OPEN","Continue the review, verify remaining IDs"]) {
+    const b=make([user("Read-only review. Do not edit or delegate. Build a full service with audio, animation, Blender."),user(follow)]);
+    const r=send(api,b,"R1 PASS test.js returns 52 rows");
+    assert.equal(r.tr.deliveryGaps.length,0);
+    assert.equal(r.tr.needsContinuation||false,false);
+    assert.equal(r.call,undefined);
+  }
+  const {reviewFollowup}=require("../task_ledger");
+  assert.equal(reviewFollowup("Продолжи ревью и исправь найденные ошибки"),false);
+  assert.equal(reviewFollowup("Continue the review and implement the fix"),false);
+});
+
+test("review coverage is scoped to the requested IDs with one correction for the same claim",()=>{
+  const api=load();
+  const body={...make([user("Продолжи ревью: проверь оставшиеся ID R2, R7. Верни PASS/OPEN.")]),client_metadata:{turn_id:"check-ids",thread_id:"review-retry"}};
+  const retry=api.ledgerDecision(body,"R2 PASS parser.js returns 42 rows",{});
+  assert.match(retry.gap,/R7/);
+  assert.equal(api.allowLedgerRetry(body,retry),true);
+  assert.equal(api.allowLedgerRetry(body,retry),false);
+  assert.equal(api.ledgerDecision(body,"R7 OPEN export.js still truncates lines\nR2 PASS parser.js returns 42 rows",{}),null);
+  assert.match(api.ledgerDecision(body,"R2 PASS one\nR7 OPEN invalid input\nR2 OPEN empty input",{}).gap,/R2/);
+});
+
+test("status filters cannot prove a clean tree and a scoped statement needs no new checks",()=>{
+  const api=load();
+  const report="Готово, рабочее дерево чистое.";
+  const status=(cmd,out)=>make([user("Проверь состояние репозитория"),...pair("g","exec_command",{cmd},"Process exited with code 0\nOutput:\n"+out)]);
+  const filtered=status('git status --short | rg -v "^\\?\\?"; git log --oneline -1',"1234567 commit");
+  assert.match(api.ledgerDecision(filtered,report,{})?.gap,/чистота/);
+  const unsupported="Проверено 3 модуля. Да, дерево чистое, остались только файлы кэша.";
+  const gap=api.ledgerDecision(filtered,unsupported,{}).gap;
+  const corrected=api.deliveryReport(unsupported,filtered,[gap]);
+  assert.match(corrected,/Проверено 3 модуля/);
+  assert.match(corrected,/не подтверждена/);
+  assert.doesNotMatch(corrected,/дерево чистое|файлы кэша/);
+  assert.equal(api.ledgerDecision(filtered,"В отслеживаемых файлах изменений нет.",{}),null);
+  assert.equal(api.ledgerDecision(status("cd repo; git status --porcelain -uall",""),report,{}),null);
+  assert.match(api.ledgerDecision(status("git status --short","?? tmp"),"Working tree clean",{})?.gap,/чистота/);
+});
+
+test("observations stay scoped to the measured phase and never impose universal thresholds",()=>{
+  const api=load(), cmd="cd repo; node check.mjs";
+  const run=(state,playing)=>pair(state+playing,"exec_command",{cmd},'Process exited with code 0\nOutput:\n'+JSON.stringify({state,music:{playing}})+'\nEXIT=0');
+  const base=[user("Проверь музыку"),...run("PLAYING",false),...run("OVER",true)];
+  const text="Готово, музыка работает.";
+  const gap=api.ledgerDecision(make(base),text,{})?.gap;
+  assert.match(gap,/PLAYING music.playing=false/);
+  assert.equal(api.ledgerDecision(make(base),"Музыка ожидаемо отключена.",{}),null);
+  assert.equal(api.ledgerDecision(make([...base,...run("PLAYING",true)]),text,{}),null);
+  const perf=make([user("Проверь интерфейс"),...pair("fps","perf_monitor",{}, {avgFps:37.4,minFps:9.6,spikes:40,janks:9,p95:55})]);
+  assert.match(api.ledgerDecision(perf,"Работает без фризов",{})?.gap,/spikes=40/);
+  assert.equal(api.ledgerDecision(perf,"Замер 37.4 FPS, p95 55 ms, software renderer.",{}),null);
+  assert.match(api.deliveryReport("Замер 37.4 FPS",perf,[]),/spikes=40/);
+  assert.equal(api.deliveryReport("Замер 60 FPS",perf,[]),"Замер 60 FPS");
+  assert.equal(api.deliveryReport("Замер 37.4 FPS, p95 55",perf,[]),"Замер 37.4 FPS, p95 55");
+  const queue=make([user("Check the queue"),...pair("a","run_js",{code:"probe()"},{scenario:"COLD",queue:{ready:false}}),...pair("b","run_js",{code:"probe()"},{scenario:"WARM",queue:{ready:true}})]);
+  assert.match(api.ledgerDecision(queue,"COLD queue.ready=true",{})?.gap,/COLD queue.ready=false/);
+  assert.equal(api.ledgerDecision(queue,"COLD queue.ready=false\nWARM queue.ready=true",{}),null);
+  assert.equal(api.ledgerDecision(queue,"Readiness is not required on cold start.",{}),null);
+});
+
 test("late review gaps survive a shorter progress file, a restart and repeated compaction",()=>{
   const task=Array.from({length:19},(_,i)=>"## "+(i+1)+". Area "+(i+1)+"\n- Implement the requested module "+i+"\n- Verify details").join("\n");
   const thread="progress-sync";
@@ -821,6 +884,21 @@ test("repeated interruptions require fresh local checks without unlimited respaw
   assert.ok(!checked.call);
   assert.deepEqual(checked.ledger.pending().map(r=>r.id),["R2"]);
   assert.equal(checked.ledger.state.items[0].by,"local");
+});
+
+test("only accepted follow-ups to the same reviewer can reopen a verified item",()=>{
+  const {step,pending,returned,verdict}=lifecycle("second-opinion");
+  const closed=[...pending,...returned,...pair("close","close_agent",{target:"critic"},{previous_status:{completed:verdict}})];
+  const message="Продолжи ревью: проверь оставшиеся ID";
+  const failed=[...closed,...pair("lost","send_input",{target:"critic",message},"agent not found")];
+  assert.equal(step(failed).ledger.state.reviewer,undefined);
+  const sent=[...failed,...pair("resume","resume_agent",{id:"critic"},{status:"pending_init"}),...pair("sent","send_input",{target:"critic",message},{submission_id:"ok"})];
+  assert.equal(step(sent).ledger.state.reviewer,"critic");
+  const report="Прокси не подтвердил завершение работы. Требуют проверки факты.\nR1 OPEN missing payment.js validation\nR2 PASS parser.js returns 25 rows";
+  const final=step([...sent,...pair("review","wait_agent",{targets:["critic"]},{status:{critic:{completed:report}}})]);
+  assert.equal(final.action?.name,"close_agent");
+  assert.deepEqual(final.ledger.pending().map(r=>r.id),["R1","R2"]);
+  assert.equal(final.ledger.state.provisionalReview,true);
 });
 
 test("a completed reviewer is released through the native tool and only unresolved findings get rechecked",()=>{

@@ -228,6 +228,49 @@ function observe(s,name,a,out,failed) {
   return ids.some(id=>results.get(id)===true);
 }
 
+function reviewFollowup(text) {
+  const task=String(text||"").trim();
+  return /^(?:(?:продолж(?:и|ай)|возобнови|заверши|повтори)\s+(?:независимое\s+)?(?:ревью|аудит|проверку(?=\s|[,:.!]|$))|(?:продолж(?:и|ай)\s*[:,—-]\s*)?проверь\s+оставшиеся\s+(?:id|пункты)|(?:continue|resume|finish|repeat)\s+(?:the\s+)?(?:read[- ]only\s+|independent\s+)?(?:review|audit)\b|(?:review|verify|check) (?:the )?remaining (?:ids|requirements)\b)/iu.test(task) &&
+    !/(?:исправь|поправь|почини|доработай|внеси|реализуй|устрани|измени|внедри|\b(?:fix|implement|apply|modify|repair|edit|patch|change)\b)/iu.test(task);
+}
+
+function sampleCheck(samples,name,a,out) {
+  const shell=/^(?:exec_command|shell_command)$/.test(name);
+  const cmd=String(a?.cmd||a?.command||"").replace(/^(?:cd|Set-Location)\s+[^;\n]+;\s*/i,"");
+  if (!(shell?testCommand.test(cmd):runtimeTool.test(name)) || out.length>24000 || !out.includes("{")) return;
+  const raw=out.replace(/^[\s\S]*?^Output:\s*/m,"").trim().replace(/\s+EXIT=0$/i,"");
+  const parsed=args(raw);
+  const values=parsed && typeof parsed==="object" && !Array.isArray(parsed) && Object.keys(parsed).length
+    ? [parsed] : raw.split(/\r?\n/).filter(x=>x.startsWith("{") && x.endsWith("}")).slice(-8).map(args);
+  const key=hash(name+" "+(cmd||a?.code||"")).slice(0,12);
+  for (const row of values) {
+    if (!row || typeof row!=="object") continue;
+    const state=String(row.state??row.phase??row.scenario??row.case??"");
+    const phase=/^[A-Za-z_][\w-]{0,23}$/.test(state)?state:"";
+    const flags=[];
+    for (const [k,v] of Object.entries(row)) {
+      if (typeof v==="boolean" && /^(?:ok|success|passed|playing|connected|ready|running|healthy|loaded)$/i.test(k)) flags.push(k+"="+v);
+      if (v && typeof v==="object" && /^[a-z][\w-]{0,24}$/i.test(k)) {
+        for (const field of ["ok","success","passed","playing","connected","ready","running","healthy","loaded"])
+          if (typeof v[field]==="boolean") flags.push(k+"."+field+"="+v[field]);
+      }
+    }
+    if (Number.isFinite(row.avgFps))
+      for (const k of ["avgFps","minFps","p95","p99","janks","spikes"]) if (Number.isFinite(row[k])) flags.push(k+"="+row[k]);
+    if (!flags.length) continue;
+    const id=key+":"+phase;
+    const prior=samples.findIndex(x=>x.id===id);
+    if (prior>=0) samples.splice(prior,1);
+    samples.push({id,phase,detail:flags.slice(0,10).join(" ")});
+    if (samples.length>10) samples.shift();
+  }
+}
+
+function sampleSummary(samples) {
+  return samples.filter(x=>x.detail.includes("=false") || /(?:janks|spikes)=[1-9]/.test(x.detail))
+    .slice(-4).map(x=>(x.phase?x.phase+" ":"")+x.detail).join(" | ").slice(0,450);
+}
+
 function evidenceProblem(evidence,compare,item,independent) {
   if (item.probe || independent) {
     for (const block of evidence.match(/\{[^{}]{0,2048}\}/g)||[]) {
@@ -465,6 +508,8 @@ class TaskLedger {
     const rejected=new Set(),seen=new Set(),duplicates=new Set(),proofs=new Map();
     const {compare,probe}=demands(s);
     const requested=this.pending().map(r=>r.id);
+    const provisional=independent && /^(?:Прокси не подтвердил завершение работы\.|Работа не завершена\. Непроверенных пунктов)/u.test(text.trimStart());
+    if (independent) s.provisionalReview=provisional;
     let weak=false,actionable=false;
     for (const line of text.split(/\r?\n/)) {
       const m=/^\s*(?:[-*]\s*)?\[?(R\d+)\]?\s*[:| -]*\s*(PASS|OPEN|FAIL|BLOCKED)\b[\s:|-]+(.{8,})$/i.exec(line.replaceAll("**",""));
@@ -475,6 +520,10 @@ class TaskLedger {
       seen.add(item.id);
       if (rejected.has(item.id)) continue;
       const pass=m[2].toUpperCase()==="PASS";
+      if (pass && provisional) {
+        if (requested.includes(item.id)) weak=true;
+        continue;
+      }
       const proof=one(m[3]);
       const normalized=proof.toLowerCase().replace(/\br\d+\b/g,"").trim();
       const prior=proofs.get(normalized);
@@ -529,6 +578,7 @@ class TaskLedger {
       s.seen[key]=true;
       this.dirty=true;
       const bad=failed(out);
+      if (!bad) sampleCheck(s.samples??=[],name,a,out);
       if (!bad) {
         recordAction(s,name,call,a,out);
         observeSkills(s.skills,call,name,a,out);
@@ -544,8 +594,9 @@ class TaskLedger {
         s.observed=true;
         s.check=key;
       }
-      const native=(!call.namespace || /^multi_agent_v\d+$/.test(call.namespace)) && /^(?:multi_agent_v\d+__)?(?:spawn_agent|wait|wait_agent|close_agent)$/.test(call.name);
+      const native=(!call.namespace || /^multi_agent_v\d+$/.test(call.namespace)) && /^(?:multi_agent_v\d+__)?(?:spawn_agent|wait|wait_agent|close_agent|send_input)$/i.test(call.name);
       if (native && name==="spawn_agent" && String(item.call_id).startsWith("call_ledger_")) {
+        delete s.releasedReviewer;
         s.rechecked=s.reviewRevision===s.revision;
         s.reviewRevision=s.revision;
         s.reviewCheck=s.check;
@@ -561,6 +612,15 @@ class TaskLedger {
           s.reviewFailed=s.incompleteReview=false;
         }
         else s.reviewFailed=true;
+      } else if (native && name==="send_input" && !bad && data?.submission_id && !s.reviewer &&
+          s.releasedReviewer && (a.target??a.id??a.agent_id)===s.releasedReviewer &&
+          s.reviewRevision===s.revision && reviewFollowup(a.message)) {
+        s.reviewer=s.releasedReviewer;
+        delete s.releasedReviewer;
+        delete s.reviewCloseCall;
+        s.reviewEnded=s.reviewReturned=s.closeFailed=s.finished=false;
+        s.waits=s.lastActiveWait=s.waitErrors=0;
+        s.reviewActivity=Date.now();
       } else if (native && s.reviewer && /^(?:wait|wait_agent|close_agent)$/.test(name)) {
         const ids=a?.targets??a?.ids??a?.target??a?.id??a?.agent_id;
         if (![ids].flat().includes(s.reviewer)) continue;
@@ -585,6 +645,7 @@ class TaskLedger {
             continue;
           }
           s.reviewCloseCall=item.call_id;
+          if (s.reviewReturned && s.reviewRevision===s.revision) s.releasedReviewer=s.reviewer;
           delete s.reviewer;
           if (!s.reviewReturned && s.reviewRevision===s.revision) {
             s.reviewInterruptions=(s.reviewInterruptions||0)+1;
@@ -681,6 +742,8 @@ class TaskLedger {
   }
 
   audit(hints=[]) {
+    const observed=sampleSummary(this.state.samples||[]);
+    if (observed) hints=["Check these observations against the requested behavior: "+observed+". Process exit alone does not establish feature success. A different state is not a retest. False may be expected. Verify only relevant discrepancies and report measurement limitations.",...hints];
     if (this.state.skills) hints=[skillInstructions(this.state.skills),...hints];
     if (this.state.progressFiles?.length || this.pending().some(r=>r.status==="open" && r.evidence))
       hints=["Compare edited progress records with the current evidence for every subitem. Flag real contradictions under the relevant ID. A shorter record is not proof of completion. Accept equivalent wording. Do not require a separate log or literal IDs. Prefer newer specific observations to stale claims.",...hints,this.coverage()];
@@ -697,4 +760,4 @@ class TaskLedger {
   }
 }
 
-module.exports={TaskLedger,attachmentText,extract,reviewerGone,markdownIntent,progressFile};
+module.exports={TaskLedger,attachmentText,extract,reviewerGone,markdownIntent,progressFile,reviewFollowup,sampleCheck,sampleSummary};
