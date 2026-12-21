@@ -4508,7 +4508,7 @@ function selectReviewTools(body, maps) {
   if (relevant.length) body.tools = relevant;
 }
 
-const { TaskLedger, attachmentText, extract: requirementParts, reviewerGone, markdownIntent, progressFile, reviewFollowup, sampleCheck, sampleSummary } = require("./task_ledger");
+const { TaskLedger, attachmentText, extract: requirementParts, revisionBrief, reviewerGone, markdownIntent, progressFile, reviewFollowup, sampleCheck, sampleSummary } = require("./task_ledger");
 const ledgers = new WeakMap();
 const reviewActivity=new Map();
 const mainTaskEnabled=()=>!/^(?:0|false|no)$/i.test(process.env.CODEX_MAIN_TASK_RESTORE||"1");
@@ -4676,7 +4676,9 @@ function trackRequirements(body) {
   const source=anchor ? messageContentText(anchor.content).trim() : previousCheckpointTask(body);
   const last=window.findLast(isUserMessageItem);
   const resuming=last && isExplicitResume(messageContentText(last.content).trim());
-  const existingOnly=!ref && !scope.attachment && !(scope.implementation &&
+  const list=!ref && !scope.attachment && revisionBrief(source);
+  const outcomes=list && (list.feedback || !scope.implementation && completionProof(scope.turn,scope.priorProof).includes("edit"));
+  const existingOnly=!ref && !scope.attachment && !outcomes && !(scope.implementation &&
       (scope.large && briefParts(source).length>=3 || (scope.large || /(?:completely|fully|redesign|overhaul)/i.test(source)) && requirementParts(source).length>=2 || (source.match(/^\s*(?:[-*+]|(?:\*{1,3}|_{1,3})?\d+[.)](?:\*{1,3}|_{1,3})?|#{1,6})\s+/gm)||[]).length>=2));
   if (!source || existingOnly && !resuming) return;
   const updates=scope.turn.filter(isUserMessageItem).map(x=>messageContentText(x.content).trim())
@@ -4684,6 +4686,10 @@ function trackRequirements(body) {
   const identity=JSON.stringify([source,anchor?.id || window.slice(0,Math.max(0,scope.index)).filter(isUserMessageItem).length,lastSummary?.id || ""]);
   const ledger=new TaskLedger(CHECKPOINT_DIR,String(thread)).open({source,identity,ref,updates,project,existingOnly,home:process.env.CODEX_HOME||__dirname});
   if (!ledger || scope.attachment && ledger.state.original && deliveryScope({input:[{type:"message",role:"user",content:ledger.state.original}]}).readOnly) return;
+  if (outcomes && !ledger.state.outcomes) {
+    ledger.state.outcomes=true;
+    ledger.dirty=true;
+  }
   if (mainTaskEnabled()) ledger.track();
   if (resuming) {
     const key=deliveryHash(JSON.stringify([identity,last.id,window.indexOf(last)]));
@@ -4830,6 +4836,9 @@ function ledgerPolicy(source,body) {
     body.input.push({type:"message",role:"developer",content:[{type:"input_text",text:note}]});
   }
   const tail=source.input.at(-1);
+  const signals=sampleSummary(s.samples||[]);
+  if (!s.reviewer && tail?.call_id && signals.includes(" mismatch="))
+    taskAdvice(body,"Verify these differences in the same scenario. Check whether each is expected before claiming success. Use existing evidence and retest only an unresolved discrepancy. "+signals);
   const closed=s.reviewCloseCall && tail?.call_id===s.reviewCloseCall && !s.incompleteReview;
   const progress=s.progressCall && tail?.call_id===s.progressCall;
   const returning=isCompactionSummaryItem(tail) || isUserMessageItem(tail) && (ledger.resume || isExplicitResume(messageContentText(tail.content).trim()));
@@ -5410,13 +5419,14 @@ function deliveryScope(body) {
   const attachment = /files pasted by the user/i.test(request);
   const correction = !readOnly && (challenge || rejectedResult.test(request.slice(0, 300)) || /(?:^|\n)\s*(?:(?:задача|работа|проблема)\s+(?:вс[её]\s+ещ[её]\s+)?не\s+(?:выполнена|сделана|решена|завершена)|(?:это\s+)?(?:до сих пор|вс[её] ещ[её]) не работает|(?:the )?(?:task|work|issue) (?:is )?(?:still )?(?:not (?:done|complete|fixed|resolved)|incomplete)|still (?:broken|not working))(?=[\s.:!,]|$)/iu.test(request));
   const implementation = !readOnly && (correction || conversational || /(?:^|\s)(?:доработай|переработай|улучши|замени|перенеси|настроим|собери|перепишем|обновим|добавим|сделаем|улучшим|переработаем|improve|replace|rewrite|repair)(?=\s|[,.!]|$)/iu.test(primary) || attachment || finishBrief.test(request) || /(?:сделай|реализуй|переделай|исправь|доделай|продолжай|выполни|перерисуй|оптимизируй|внедри|перепиши|я\s+(?:же\s+)?просил|полная переработка|создай|добавь|почини|обнови|настрой|разработай|\b(?:implement|build|create|add|fix|refactor|update|redesign|optimize|finish)\b)/iu.test(request));
-  const large = implementation && (attachment || finishBrief.test(request) ||
+  const revision=!readOnly && !attachment && revisionBrief(request)?.feedback;
+  const large = !!revision || implementation && (attachment || finishBrief.test(request) ||
     (conversational || correction || /(?:улучши|переработай|переделай|добавь|исправь|доработай|почини|improve|replace|rewrite|repair|fix|add)/iu.test(primary)) && (briefParts(request).length >= 3 || deliveryAreas(request).length >= 2 ||
       /(?:\sи\s|\sand\s).{1,100}(?:\sи\s|\sand\s)|(?:ко? )?всей (?:игре|системе|программе)|whole (?:app|project)/iu.test(primary)) || (correction || request.length >= 100 || /(?:сделай|реализуй|создай|внедри|implement|create|build)/iu.test(request)) && briefParts(request).length >= 3 || /(?:полностью|целиком|все\s+(?:пункты|этапы)|по всем пунктам|весь\s+визуал|end.to.end|all steps)/iu.test(request) ||
     (request.match(/(?:^|\s)\d+[.)]\s/g) || []).length >= 3);
   const priorProof = index < 0 ? checkpointProof(sections.get("STATE SNAPSHOT")) : [];
   const accepted = index < 0 ? (sections.get("STATE SNAPSHOT") || "").match(/^- OUTCOME CHECKS: (.+)$/m)?.[1].split(",").filter(x => Object.hasOwn(outcomeAreas, x) || /^checked=[0-9a-f]{24}$/.test(x) || /^used=[a-z][\w-]{0,80}$/i.test(x)) : [];
-  return { request, readOnly, attachment, implementation, large, correction, current, accepted, turn: items.slice(index + 1), index, priorProof,reviewIds:auditIds?idsFrom(auditIds):undefined };
+  return { request, readOnly, attachment, implementation:implementation||!!revision, large, correction:correction||!!revision, current, accepted, turn: items.slice(index + 1), index, priorProof,reviewIds:auditIds?idsFrom(auditIds):undefined };
 }
 
 function missingChecks(scope, proof) {
@@ -5681,7 +5691,7 @@ function requestWording(source) {
 function routeUserDecision(original, body, resuming=false) {
   if (!Array.isArray(original.input) || !Array.isArray(body.tools) || !Array.isArray(body.input)) return;
   const tool = body.tools.find(t => t.name === "message_user__request_user_input" || t.name === "request_user_input");
-  if (!tool || /only available in plan mode/i.test(tool.description || "")) return;
+  const panel=tool && !/only available in plan mode/i.test(tool.description || "");
   const meta = original.client_metadata;
   if (meta?.root_turn_id && meta.turn_id && meta.root_turn_id !== meta.turn_id) return;
   const detail = meta?.["x-codex-turn-metadata"];
@@ -5692,13 +5702,18 @@ function routeUserDecision(original, body, resuming=false) {
           event.request_kind && event.request_kind !== "turn") return;
     } catch { return; }
   }
-  tool.description = "Ask the user in the interactive question panel. Use for explicit requests to ask, or a necessary choice only the user can make. Wait for the answer and honor it. Never ask again for an answered choice. " + (tool.description || "");
+  if (panel) tool.description = "Ask the user in the interactive question panel. Use for explicit requests to ask, or a necessary choice only the user can make. Wait for the answer and honor it. Never ask again for an answered choice. " + (tool.description || "");
   if (resuming || original.tool_choice && original.tool_choice !== "auto" || userPausedTask(original)) return;
   const tail = original.input.findLast(x => !["developer", "system"].includes(x?.role));
   if (!isUserMessageItem(tail)) return;
   const raw = messageContentText(tail.content);
   if (!raw || raw.length > 32000 || isUserControlEnvelope(raw) || isExplicitResume(raw)) return;
   const text = requestWording(raw);
+  const scope=deliveryScope(original);
+  if (!scope.readOnly && (scope.large || revisionBrief(raw)) && !/(?:не (?:спрашивай|уточняй|задавай)|без (?:вопросов|уточнений)|(?:реши|выбери|выбирай) сам|на тво[ейё] усмотрение|do not ask|don't ask|no questions|you decide|choose yourself)/iu.test(text)) {
+    taskAdvice(body,"Resolve each point against the user's goal, prior answers, project rules and available evidence. Distinguish alternatives from cumulative requirements. If intent or a consequential choice remains ambiguous, "+(panel?"use "+tool.name:"ask in chat")+" for one focused clarification with concrete options before the dependent edit. Do independent work where possible. Do not guess, repeat answered questions or ask about routine implementation choices.");
+  }
+  if (!panel) return;
   if (/^(?:стоп|погоди|остановись|поясни|расскажи|ответь|повтори|что|зачем|можно ли|как|почему|объясни|переведи|why|tell me|repeat|wait|hold on|do you|should|is|cancel|summarize|translate|explain|what|how|stop|pause)(?=[\s:,.!?]|$)|^[<#/{]|[`«"]|~~~/iu.test(text)) return;
   if (/(?:не (?:спрашивай|уточняй|задавай|проси)|не (?:нужно|надо|стоит) (?:спрашивать|уточнять)|без (?:вопросов|уточнений)|(?:реши|выбери|выбирай) сам|на тво[ейё] усмотрение|do not ask|don't ask|no questions|you decide|use your judg(?:e)?ment|choose yourself|feel free to choose|не спрашивая|сам решай|\b(?:if|whenever)\b|when needed|если |при необходимости|при желании|потом спроси|затем спроси|после этого спроси|then ask|ask me later|спроси позже)/iu.test(text)) return;
   const explicit = /(?:^|[,!.:;] *|\b(?:please|first|before starting|before proceeding) |(?:сначала|сперва|вначале|обязательно|пожалуйста|но сначала|перед началом|перед сборкой) )(?:спроси(?: меня| у меня| какой| какую| что| как| про)?|задай (?:мне |один |уточняющий )*вопрос(?:ы)?|уточни у меня|согласуй со мной|ask me|ask (?:a |one )?(?:clarifying )?question|confirm with me)(?=\s|[,.:!?]|$)/iu.test(text);
@@ -5967,6 +5982,7 @@ async function applySkillWorkflow(source,body) {
   const {ledger,scope,summary,project,home,key,file}=ctx;
   const s=ledger?.state;
   if (s?.reviewer || s?.missing || !scope.request || /^Read-only review\. Do not edit or delegate/i.test(scope.request)) return;
+  if (/request_user_input$/.test(body.tool_choice?.name||"")) return;
   const rules=workflowRules(source);
   const network=/^(?:1|true|yes)$/i.test(process.env.CODEX_REMOTE_SKILL_LOOKUP||"") && process.env.CODEX_SKILL_DISCOVERY!=="0" && !offline(rules+" "+scope.request) && !/<network_access>\s*(?:disabled|restricted|false)/i.test(rules);
   const input=s?[s.original,...s.updates]:[scope.request];
@@ -5978,7 +5994,7 @@ async function applySkillWorkflow(source,body) {
     const text=input.map(part=>attachmentText(part,home).text).join("\n");
     if (!text.trim()) return;
     if (!KNOWLEDGE_PENDING.has(key)) {
-      const job=planSkills({text,home,project,dir:path.join(CHECKPOINT_DIR,"skill-docs"),network,log:diag});
+      const job=planSkills({text,home,project,dir:path.join(CHECKPOINT_DIR,"skill-docs"),network,complex:!!(scope.large || s?.outcomes),log:diag});
       KNOWLEDGE_PENDING.set(key,job.finally(()=>KNOWLEDGE_PENDING.delete(key)));
     }
     const next=await KNOWLEDGE_PENDING.get(key);

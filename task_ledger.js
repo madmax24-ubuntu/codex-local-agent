@@ -52,6 +52,26 @@ function numberedSections(text) {
   return intro?[intro,...sections]:sections;
 }
 
+function revisionBrief(text) {
+  if (!text || text.length>24000 || !/\d[.)]|(?:^|\n)\s*[-*+]\s/.test(text)) return;
+  const code=[];
+  const raw=protectCode(text,value=>"\x01"+(code.push(value)-1)+"\x02").trim();
+  let marks=[...raw.matchAll(/^[ \t]{0,3}(?:[-*+]|(?:\*{1,3}|_{1,3})?\d{1,3}[.)](?:\*{1,3}|_{1,3})?)[ \t]+(?=\S)/gm)];
+  if (marks.length<2) marks=[...raw.matchAll(/(?<!\S)(\d{1,3})[.)]\s+(?=\S)/g)];
+  if (marks.length<2 || marks.some((m,i)=>m[1] && +m[1]!==i+1)) return;
+  const intro=markdownLine(raw.slice(0,marks[0].index));
+  if (intro.length>320 || /(?:только (?:анализ|диагностика|оценка)|пока (?:только|просто)|без (?:изменений|правок)|не (?:трогай|меняй|исправляй)|just (?:review|explain)|analysis only|no changes|don't (?:change|edit)|do not (?:change|edit))/iu.test(raw) ||
+      /(?:[?]|^(?:как |можно ли|стоит ли|предложи|сравни|how |should |compare |explain ))/iu.test(intro)) return;
+  const parts=marks.map((m,i)=>raw.slice(m.index,marks[i+1]?.index).trim());
+  const rejected=/(?:не (?:устраива|удовл\p{L}*твор|нравит|годит|доволен|довольна)|недовол|not (?:happy|satisfied|good enough)|unhappy|unsatisfied|disappoint|missed (?:the|these))/iu.test(intro);
+  const residual=/(?:вс[её] ещ[её]|по-прежнему|до сих пор|так и не|\bstill\b|\bmissing\b)/iu;
+  const wanted=/(?:долж(?:ен|на|но|ны)|нужно|надо|требуется|(?:^|\s)(?:быстрее|меньше|больше|сделать|изменить|ускорить|убрать|заменить|добавить|исправить)(?=\s|$)|\b(?:should|must|needs? to|faster|more|less|reduce|increase|replace|remove|improve)\b)/iu;
+  const pending=parts.some(t=>residual.test(t));
+  const feedback=rejected && pending || (rejected || pending) && parts.some(t=>wanted.test(t));
+  parts[0]=raw.slice(0,marks[1].index).trim();
+  return {feedback,parts:parts.map(part=>part.replace(/\x01(\d+)\x02/g,(token,i)=>code[i]??token))};
+}
+
 function extract(text) {
   const clean = text.trim();
   if (!clean) return [];
@@ -80,6 +100,8 @@ function protectCode(clean,keep) {
 }
 
 function extractParts(clean) {
+  const revision=revisionBrief(clean);
+  if (revision?.feedback) return revision.parts;
   const lines=clean.split(/\r?\n/);
   const headings=lines.map(line=>/^ {0,3}(#{1,6})\s+\S/.exec(line)?.[1].length||0);
   const level = [1,2,3,4,5,6].find(n => headings.filter(x => x === n).length > 1);
@@ -140,6 +162,7 @@ function proofRules(s) {
   const {compare,probe,skip}=demands(s);
   return [
     "Give distinct evidence per outcome. Inspect actual behavior where permitted. Do not edit just to satisfy the register.",
+    s.outcomes?"For each disputed outcome compare the user's original goal to the result in use. Verify all examples and variants. A mechanism, a changed parameter or an isolated helper call alone cannot establish the user-visible effect. Compare speed under equivalent conditions, inspect appearance and motion directly when relevant. Reconcile conflicting observations before PASS. Respect the requested scope.":"",
     compare.length?"For "+compare.join(", ")+" compare old and new results over the full scope. Cosmetic edits alone do not count.":"",
     probe.length?"For "+probe.join(", ")+" trace the resource through its actual consumer. Distinguish intended recovery from unexpected fallback. Use existing runtime checks, logs or assertions. No special JSON format is required.":"",
     skip?"Respect restrictions on execution. Identify untested behavior and use permitted inspection.":""
@@ -239,7 +262,7 @@ function sampleCheck(samples,name,a,out) {
   const cmd=String(a?.cmd||a?.command||"").replace(/^(?:cd|Set-Location)\s+[^;\n]+;\s*/i,"");
   if (!(shell?testCommand.test(cmd):runtimeTool.test(name)) || out.length>24000 || !out.includes("{")) return;
   const raw=out.replace(/^[\s\S]*?^Output:\s*/m,"").trim().replace(/\s+EXIT=0$/i,"");
-  const parsed=args(raw);
+  const parsed=args(!shell && raw.startsWith("{") ? raw.slice(0,raw.lastIndexOf("}")+1) : raw);
   const values=parsed && typeof parsed==="object" && !Array.isArray(parsed) && Object.keys(parsed).length
     ? [parsed] : raw.split(/\r?\n/).filter(x=>x.startsWith("{") && x.endsWith("}")).slice(-8).map(args);
   const key=hash(name+" "+(cmd||a?.code||"")).slice(0,12);
@@ -247,7 +270,22 @@ function sampleCheck(samples,name,a,out) {
     if (!row || typeof row!=="object") continue;
     const state=String(row.state??row.phase??row.scenario??row.case??"");
     const phase=/^[A-Za-z_][\w-]{0,23}$/.test(state)?state:"";
-    const flags=[];
+    const flags=[],comparisons=[];
+    for (const [section,obj] of [["",row],...Object.entries(row)]) {
+      if (!obj || typeof obj!=="object" || section && !/^[a-z][\w-]{0,24}$/i.test(section)) continue;
+      const pair=(field,before,after)=>{
+        if (![before,after].every(x=>Number.isFinite(x)||typeof x==="boolean")) return;
+        const label=(section?section+".":"")+field;
+        comparisons.push(label);
+        if (before!==after) flags.push(label+" mismatch="+before+"->"+after);
+      };
+      pair("expected/actual",obj.expected,obj.actual);
+      if (/^(?:restored|recovered|reloaded|rollback|roundtrip)$/i.test(section)) {
+        for (const [field,value] of Object.entries(obj)) {
+          if (/^[a-z][\w-]{0,24}$/i.test(field)) pair(field,obj[field+"Before"]??row.before?.[field],value);
+        }
+      }
+    }
     for (const [k,v] of Object.entries(row)) {
       if (typeof v==="boolean" && /^(?:ok|success|passed|playing|connected|ready|running|healthy|loaded)$/i.test(k)) flags.push(k+"="+v);
       if (v && typeof v==="object" && /^[a-z][\w-]{0,24}$/i.test(k)) {
@@ -257,17 +295,18 @@ function sampleCheck(samples,name,a,out) {
     }
     if (Number.isFinite(row.avgFps))
       for (const k of ["avgFps","minFps","p95","p99","janks","spikes"]) if (Number.isFinite(row[k])) flags.push(k+"="+row[k]);
-    if (!flags.length) continue;
     const id=key+":"+phase;
     const prior=samples.findIndex(x=>x.id===id);
+    if (!flags.length && !comparisons.some(key=>samples[prior]?.detail.includes(key+" mismatch="))) continue;
     if (prior>=0) samples.splice(prior,1);
+    if (!flags.length) continue;
     samples.push({id,phase,detail:flags.slice(0,10).join(" ")});
     if (samples.length>10) samples.shift();
   }
 }
 
 function sampleSummary(samples) {
-  return samples.filter(x=>x.detail.includes("=false") || /(?:janks|spikes)=[1-9]/.test(x.detail))
+  return samples.filter(x=>x.detail.includes("=false") || / mismatch=|(?:janks|spikes)=[1-9]/.test(x.detail))
     .slice(-4).map(x=>(x.phase?x.phase+" ":"")+x.detail).join(" | ").slice(0,450);
 }
 
@@ -760,4 +799,4 @@ class TaskLedger {
   }
 }
 
-module.exports={TaskLedger,attachmentText,extract,reviewerGone,markdownIntent,progressFile,reviewFollowup,sampleCheck,sampleSummary};
+module.exports={TaskLedger,attachmentText,extract,revisionBrief,reviewerGone,markdownIntent,progressFile,reviewFollowup,sampleCheck,sampleSummary};

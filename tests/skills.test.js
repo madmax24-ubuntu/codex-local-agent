@@ -60,6 +60,21 @@ const fixtures=(t,bad=false)=>{
   return urls;
 };
 
+test("infer a relevant skill from project dependencies without exporting manifest data",async t=>{
+  const target=path.join(root,"example");
+  write(path.join(target,"package.json"),JSON.stringify({dependencies:{three:"1",react:"2","private-dependency":"3"}}));
+  const urls=fixtures(t);
+  const args={home,project:target,dir,network:true,complex:true,text:"Анимация всё еще выглядит плохо, сцена тормозит"};
+  await planSkills(args);
+  assert.ok(urls.some(x=>x.includes("q=threejs")));
+  assert.ok(urls.every(x=>!/(private-dependency|react|example)/.test(x)));
+  urls.length=0;
+  assert.equal(await planSkills({...args,text:"Без скиллов. "+args.text}),undefined);
+  const local=await planSkills({...args,text:"Без сети. "+args.text});
+  assert.equal(local.network,false);
+  assert.deepEqual(urls,[]);
+});
+
 test("the public build keeps remote discovery off unless explicitly enabled",async t=>{
   const urls=fixtures(t);
   const previous=process.env.CODEX_REMOTE_SKILL_LOOKUP;

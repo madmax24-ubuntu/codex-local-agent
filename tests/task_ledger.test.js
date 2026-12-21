@@ -43,6 +43,78 @@ const send=(api,body,text="Готово. Остальное вне подтве�
   ]}})).map(line=>JSON.parse(line.slice(5)));
   return {events,tr,ledger:api.ledgers.get(body),call:events.at(-1)?.response?.output?.find(x=>x.type==="function_call")};
 };
+test("a conversational correction retains all outcomes and routes contradictions to independent review",()=>{
+  const api=load();
+  const brief="Мне не удовлятворяет результат:\n1. Отчёт всё ещё нечитаем\n2. Импорт должен сохранять типы и порядок\n3. Изменить фильтры, остальные сделать понятнее\n4. Быстрее переключать разделы";
+  for (const [i,text] of [brief,brief.replace(/\s+/g," "), "Not satisfied:\n- Input still drops rows\n- Export should be faster"].entries()) {
+    const body=make([user(text),...edit("start"),...pair("replay","run_js",{code:"probe()"},
+      {restored:{countBefore:3,count:4}})],"feedback-"+i);
+    const {call,ledger}=send(api,body);
+    assert.equal(call.name,"spawn_agent");
+    const msg=JSON.parse(call.arguments).message;
+    assert.match(msg,/restored.count mismatch=3->4/);
+    assert.match(msg,/equivalent conditions/);
+    assert.equal(ledger.state.items.length,i===2?2:4);
+    assert.ok(ledger.state.items.at(-1).body.includes(i===2?"faster":"разделы"));
+    const solo=send(api,make([user(text+"\nБез субагентов"),...edit("solo")],"solo-"+i));
+    assert.equal(solo.ledger.state.reviewRequired,false);
+    assert.ok(!solo.call);
+  }
+});
+
+test("review after compaction carries disputed outcomes, retests and native MCP observations",()=>{
+  const start=load(),thread="correction-restart";
+  const b=make([user("Не устраивает результат:\n1. Строки всё ещё теряются\n2. Импорт должен быть быстрее")],thread);
+  start.trackRequirements(b);
+  const l=start.ledgers.get(b);
+  const cont=start.buildCompactionContinuity(b);
+  cont.register={key:l.state.key,outline:l.outline()};
+  const summary=start.buildCompactionRecoverySummary(b,cont);
+  const api=load();
+  const check=(id,n)=>{
+    const calls=pair(id,"mcp__test__run_js",{code:"probe()"},"");
+    calls[1].output=[{type:"input_text",text:"Wall time: 0.02 seconds\nOutput:"},
+      {type:"input_text",text:JSON.stringify({before:{rows:5},restored:{rows:n}},null,2)},
+      {type:"input_text",text:"\n_note: Debug only — page reload will reset."}];
+    return calls;
+  };
+  const input=[user(summary),...edit("later"),...check("broken",4)];
+  const body=make(input,thread);
+  api.trackRequirements(body);
+  const prepared=api.prepareRequest(body);
+  const append=api.captureTurnSuffixes(prepared.body,body);
+  api.ledgerPolicy(body,prepared.body);
+  append();
+  assert.match(JSON.stringify(prepared.body.input.at(-1)),/restored.rows mismatch=5->4/);
+  const {ledger,call}=send(api,make([...input,...check("fixed",5)],thread));
+  assert.equal(ledger.state.key,l.state.key);
+  assert.equal(ledger.state.outcomes,true);
+  assert.equal(call.name,"spawn_agent");
+  assert.doesNotMatch(JSON.parse(call.arguments).message,/restored.rows mismatch/);
+});
+
+test("uncertain lists prompt for missing decisions without inventing scope or forcing repeated questions",()=>{
+  const api=load();
+  const text="1. Новый хост или текущий\n2. Перенос базы";
+  const create=(content,after=[],panel=true)=>{
+    const b=make([user(content),...after],"ambiguity-"+content);
+    if(panel) b.tools=[...tools,{type:"function",name:"request_user_input",parameters:{type:"object"}}];
+    api.trackRequirements(b);
+    const prepared=api.prepareRequest(b);
+    api.captureTurnSuffixes(prepared.body,b)();
+    return {ledger:api.ledgers.get(b),hint:JSON.stringify(prepared.body.input),choice:prepared.body.tool_choice};
+  };
+  const start=create(text);
+  assert.ok(!start.ledger && !start.choice);
+  assert.match(start.hint,/use request_user_input for one focused clarification/);
+  assert.match(create(text+" в облако",[],false).hint,/ask in chat/);
+  assert.doesNotMatch(create(text+"\nВыбери сам").hint,/focused clarification/);
+  assert.doesNotMatch(create("Просто посмотри, без правок\n"+text).hint,/focused clarification/);
+  assert.ok(!create(text,pair("q","request_user_input",{},"текущий")).ledger);
+  assert.equal(create(text,edit("actual")).ledger.state.items.length,2);
+  assert.ok(!create("Только посмотри, без правок\n"+text,edit("past")).ledger);
+});
+
 test("follow-up review remains read only without suppressing a later implementation",()=>{
   const api=load();
   for (const follow of ["Продолжи ревью: проверь оставшиеся ID и верни итог PASS/OPEN","Continue the review, verify remaining IDs"]) {
