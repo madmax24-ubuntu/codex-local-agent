@@ -28,7 +28,7 @@ function check(root,target){
     return url.href;
   }
   if(!path.isAbsolute(target)||/^[\\/]{2}/.test(target))throw Error("Expected local URL or absolute file path");
-  const file=fs.realpathSync.native(target),rel=path.relative(root,file);
+  const file=fs.realpathSync.native(target),rel=path.relative(fs.realpathSync.native(root),file);
   if(path.isAbsolute(rel)||rel.split(path.sep)[0]===".."||!(/\.(?:html?|png|jpe?g|gif|webp|blend)$/i.test(file))||!fs.statSync(file).isFile())throw Error("Use an HTML, image or Blender file inside this workspace");
   return file;
 }
