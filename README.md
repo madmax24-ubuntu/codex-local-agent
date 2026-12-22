@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/madmax24-ubuntu/codex-local-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/madmax24-ubuntu/codex-local-agent/actions/workflows/ci.yml)
 
-**Use your local model in Codex CLI or the Codex IDE extension, from the first bug report to a reviewed patch.** Codex Local Agent connects Codex to [llama.cpp](https://github.com/ggml-org/llama.cpp) and helps the model plan work, use tools, check results, and resume after interruptions.
+**Use your local model in Codex CLI or the Codex IDE extension, from the first bug report to a reviewed patch.** Codex Local Agent connects Codex to [llama.cpp](https://github.com/ggml-org/llama.cpp), rdna-boost, Caldera and Strata. It helps the model plan work, use tools, check results, and resume after interruptions.
 
 [Quick start](#quick-start) · [Tested models](#tested-models-and-codex-versions) · [Русская документация](docs/README.ru.md)
 
@@ -10,7 +10,7 @@
 
 **[Download Install-Windows.cmd](https://github.com/madmax24-ubuntu/codex-local-agent/releases/download/v3.1.0/Install-Windows.cmd)** · [Portable ZIP](https://github.com/madmax24-ubuntu/codex-local-agent/releases/download/v3.1.0/codex-local-agent-v3.1.0.zip)
 
-Start your llama.cpp server and double-click the downloaded installer. It checks the archive's SHA-256, installs under `%LOCALAPPDATA%\CodexLocalAgent`, opens VS Code and adds a desktop shortcut. The default server is `http://127.0.0.1:8080`. If it is unavailable, enter the URL of your trusted server. Choose a model if prompted. Open your project folder in the new window and select Codex.
+Start your inference server and double-click the downloaded installer. It checks the archive's SHA-256, installs under `%LOCALAPPDATA%\CodexLocalAgent`, opens VS Code and adds a desktop shortcut. The default server is `http://127.0.0.1:8080`. If it is unavailable, enter the URL of your trusted server. Choose a model if prompted. Open your project folder in the new window and select Codex.
 
 The first launch needs internet access and about 5 GB of free space. It downloads roughly 1 GB from the upstream distributors, checks SHA-256 and installs VS Code Portable 1.150.0, OpenAI Codex extension 26.825.51511, Codex CLI 0.177.1, Node.js 24.12.0 and Python 3.13.12. The editor and extension have automatic updates disabled. Review security updates manually. These are stock distributions. Models, llama.cpp and optional MCP servers are separate.
 
@@ -18,7 +18,7 @@ The launcher creates a separate `portable/codex-home` with `config.toml`, model 
 
 For a custom location extract the **Portable ZIP** into a short writable path outside Temp and run `Start-Windows.cmd`. Reuse it to launch without overwriting your profile. Run `Start-Windows.cmd --check` to validate the installation without opening the editor. To switch servers, close this editor and run `Start-Windows.cmd --configure` from its folder. It backs up generated files before rebuilding them and keeps your instructions. The manual setup below remains available.
 
-Portable refreshes the model label from llama.cpp on launch, keeping the model ID and session history intact. Set `CLA_DISPLAY_NAME` to pin a label or use `--display-name` with install.py. Run `Start-Windows.cmd --configure` to reset a pinned label after clearing the variable or to change the model ID or context.
+Portable refreshes the model label from the server on launch, keeping the model ID and session history intact. Set `CLA_DISPLAY_NAME` to pin a label or use `--display-name` with install.py. Run `Start-Windows.cmd --configure` to reset a pinned label after clearing the variable or to change the model ID or context.
 
 ## What's new in 3.1
 
@@ -70,7 +70,7 @@ Suppose you ask the agent to fix a freeze, then add “keep the current UI and d
 
 ## How it works
 
-The Node.js proxy runs between Codex and a local or remote llama.cpp server. It translates Responses API events, replays tool history, preserves `AGENTS.md` guidance, and handles streaming, cancellation, and usage reporting. Codex handles tool execution, approvals, and the interface. The model still decides how to solve the task.
+The Node.js proxy runs between Codex and a local or remote inference server. It translates Responses API events, replays tool history, preserves `AGENTS.md` guidance, and handles streaming, cancellation, and usage reporting. Codex handles tool execution, approvals, and the interface. The model still decides how to solve the task.
 
 - Install interactively or automate setup with Python. The core proxy and installer require no npm or pip packages.
 - Use `--user-input` for questions in Default mode, or set `default_mode_request_user_input = true` under `[features]`. Use `--subagents` for one reviewer at a time with low reasoning effort and no nested delegation. Both agents share generation capacity on a single-slot server.
@@ -95,6 +95,12 @@ Local skill discovery works without network access. Set `CODEX_REMOTE_SKILL_LOOK
 
 ## Tested models and Codex versions
 
+**Supported inference engines** — llama.cpp, rdna-boost, Caldera and Strata. The server must expose `/v1/models` and `/v1/responses`.
+
+**Tested models** — Qwen3.6-35B, Qwen3.6-27B, Qwen3.8-27B, Qwen4-35B, Inkling 2 Mini and Muse Glimmer 1.5 (30B).
+
+Coverage varies by engine and model. We have not tested every pairing. Vision, tool calling and context limits depend on the server build and model configuration.
+
 | Tested configuration | Context window |
 | --- | ---: |
 | **Muse Glimmer 1.5 30B** · UD-IQ3_M | 131,072 tokens |
@@ -111,13 +117,13 @@ These are context windows used in testing. They do not establish maximum model c
 
 - Node.js 18+ and Python 3.10+ for setup and diagnostics.
 - Codex CLI or the Codex IDE extension with custom provider support.
-- A recent llama.cpp server exposing `/v1/models` and `/v1/responses`.
+- A supported server exposing `/v1/models` and `/v1/responses`.
 - A model and chat template that support tool calling. Image input requires a vision-capable setup.
 
 
 ## Quick start
 
-Start llama.cpp first. A typical command is:
+Start the inference server first. This example uses llama.cpp.
 
 ```bash
 llama-server -m /path/to/model.gguf --host 127.0.0.1 --port 8080 --ctx-size 32768
