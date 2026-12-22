@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -47,6 +48,37 @@ class PortableTests(unittest.TestCase):
         p.configure()
         self.assertTrue(list(self.home.glob("config.toml.backup-*")))
         self.assertEqual((self.home / "AGENTS.md").read_text(encoding="utf-8"), "custom")
+
+    def test_cached_label(self):
+        self.assertEqual(p.configure().display_name, "Qwen")
+        path = self.home / "model_catalog.json"
+        initial = json.loads(path.read_text(encoding="utf-8"))
+        self.props.return_value = {"model_path": r"C:\Models\Muse-00001-of-00003.gguf"}
+        self.assertEqual(p.configure().display_name, "Muse")
+        initial["models"][0]["display_name"] = "Muse"
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), initial)
+        self.props.side_effect = OSError()
+        self.assertEqual(p.configure().display_name, "Local AI")
+        self.props.side_effect = None
+        self.props.return_value = {"model_path": "/opt/models/Next.gguf"}
+        self.assertEqual(p.configure().display_name, "Next")
+
+    def test_legacy_and_manual_label(self):
+        os.environ["CLA_DISPLAY_NAME"] = "llm via llama.cpp"
+        p.configure()
+        del os.environ["CLA_DISPLAY_NAME"]
+        self.assertEqual(p.configure().display_name, "Qwen")
+        os.environ["CLA_DISPLAY_NAME"] = "Custom"
+        self.assertEqual(p.configure().display_name, "Custom")
+        del os.environ["CLA_DISPLAY_NAME"]
+        self.assertEqual(p.configure().display_name, "Custom")
+
+    def test_router_preserves_selection(self):
+        p.configure()
+        with patch.object(p.install, "probe_models", return_value=[{"id": "other"}, {"id": "llm"}]):
+            self.props.reset_mock()
+            self.assertEqual(p.configure().display_name, "Qwen")
+            self.props.assert_not_called()
 
     def test_generic_and_key(self):
         self.props.side_effect = OSError()

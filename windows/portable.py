@@ -174,10 +174,7 @@ def discover(previous=None):
             url = install.prompt("Start your server and press Enter or type its URL", url)
     model = install.choose_model(models, os.getenv("CLA_MODEL"), sys.stdin.isatty())
     model_id = safe(str(model.get("id") or model.get("name") or "llm"))
-    try:
-        props = install.request_json(url + "/props", timeout=5) if len(models) == 1 else {}
-    except (OSError, ValueError):
-        props = {}
+    props = install.model_props(url) if len(models) == 1 else {}
     live = int(os.getenv("CLA_CONTEXT") or props.get("default_generation_settings", {}).get("n_ctx")
                or install.model_context(model) or input("Context per server slot in tokens: "))
     if live < 2048:
@@ -191,7 +188,42 @@ def discover(previous=None):
         args += ["--usable-context", str(live // 1000 * 1000)]
     if (props.get("modalities") or {}).get("vision") or {"vision", "multimodal"}.intersection(model.get("capabilities") or []) or os.getenv("CLA_VISION") == "1":
         args.append("--vision")
-    return install.build_settings(install.parser().parse_args(args))
+    settings = install.build_settings(install.parser().parse_args(args))
+    override = os.getenv("CLA_DISPLAY_NAME", "").strip()
+    settings.auto_display_name = len(models) == 1 and not override
+    settings.display_name = override or install.model_label(props, model_id)
+    return settings
+
+
+def refresh_label(settings, saved, state):
+    catalog = HOME / "model_catalog.json"
+    data = json.loads(catalog.read_text(encoding="utf-8"))
+    model = next((m for m in data["models"] if m.get("slug") == settings.model), None)
+    if not model or model.get("display_name") != settings.display_name:
+        return
+    override = os.getenv("CLA_DISPLAY_NAME", "").strip()
+    legacy = settings.display_name == f"{settings.model} via llama.cpp"
+    if not (override or settings.auto_display_name or legacy):
+        return
+    props = {}
+    if not override:
+        try:
+            models = install.probe_models(settings.upstream, timeout=2.5)
+        except (OSError, RuntimeError, ValueError):
+            models = []
+        if models and (len(models) != 1 or (models[0].get("id") or models[0].get("name")) != settings.model):
+            return
+        if models:
+            props = install.model_props(settings.upstream)
+    label = override or install.model_label(props, settings.model)
+    if label == settings.display_name and settings.auto_display_name == (not override):
+        return
+    model["display_name"] = settings.display_name = saved["display_name"] = label
+    settings.auto_display_name = saved["auto_display_name"] = not override
+    for target, payload in ((catalog, data), (state, {install.MARKER: install.VERSION, **saved})):
+        temp = target.with_suffix(".json.tmp")
+        temp.write_text(json.dumps(payload, default=str, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        temp.replace(target)
 
 
 def configure():
@@ -221,6 +253,8 @@ def configure():
     if not settings or os.getenv("CLA_CONFIGURE") == "1":
         settings = discover(settings)
         install.write_install(settings, force=state.exists(), dry_run=False)
+    else:
+        refresh_label(settings, saved, state)
     instructions = HOME / "AGENTS.md"
     if not instructions.exists():
         shutil.copyfile(ROOT / "windows/agent-instructions.md", instructions)

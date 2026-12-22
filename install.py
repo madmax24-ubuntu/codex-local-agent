@@ -5,6 +5,7 @@ import argparse
 import json
 import math
 import os
+import re
 import shutil
 import socket
 import sys
@@ -46,6 +47,7 @@ class Settings:
     task_plan: bool = False
     user_input: bool = False
     windows_mxc: bool = False
+    auto_display_name: bool = False
 
 
 def request_json(url: str, timeout: float = 10) -> dict[str, Any]:
@@ -69,12 +71,32 @@ def normalize_upstream(value: str) -> str:
     return value.rstrip("/")
 
 
-def probe_models(upstream: str) -> list[dict[str, Any]]:
-    payload = request_json(f"{upstream}/v1/models")
+def probe_models(upstream: str, timeout: float = 10) -> list[dict[str, Any]]:
+    payload = request_json(f"{upstream}/v1/models", timeout=timeout)
     models = payload.get("data")
     if not isinstance(models, list) or not models:
         raise RuntimeError("/v1/models returned no models")
     return [item for item in models if isinstance(item, dict)]
+
+
+def model_props(upstream: str) -> dict[str, Any]:
+    try:
+        props = request_json(upstream + "/props", timeout=2.5)
+        return props if isinstance(props, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def model_label(props: dict[str, Any], model_id: str) -> str:
+    for value in (props.get("model_path"), props.get("model_alias"), model_id):
+        if not isinstance(value, str):
+            continue
+        name = value.strip().replace("\\", "/").split("/")[-1]
+        name = re.sub(r"(?:-\d{5}-of-\d{5})?\.gguf$", "", name, flags=re.I)
+        name = re.sub(r"[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]", "", name).strip()
+        if name.lower() not in ("", "llm", "default", "model"):
+            return name[:120]
+    return "Local AI"
 
 
 def model_context(model: dict[str, Any]) -> int:
@@ -470,7 +492,8 @@ def build_settings(args: argparse.Namespace) -> Settings:
         raise ValueError("auto-compaction threshold must be positive and lower than usable context")
     port = args.proxy_port if args.proxy_port else available_port(args.proxy_host, 8181)
     codex_home = Path(args.codex_home).expanduser().resolve()
-    display_name = args.display_name or f"{model_id} via llama.cpp"
+    props = model_props(upstream) if not args.display_name and not args.skip_probe and len(models) == 1 else {}
+    display_name = args.display_name or model_label(props, model_id)
     language = args.language.strip()
     capabilities = {str(value).lower() for value in selected.get("capabilities", [])}
     modalities = ["text", "image"] if args.vision or "multimodal" in capabilities or "vision" in capabilities else ["text"]

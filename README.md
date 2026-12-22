@@ -18,6 +18,8 @@ The launcher creates a separate `portable/codex-home` with `config.toml`, model 
 
 For a custom location extract the **Portable ZIP** into a short writable path outside Temp and run `Start-Windows.cmd`. Reuse it to launch without overwriting your profile. Run `Start-Windows.cmd --check` to validate the installation without opening the editor. To switch servers, close this editor and run `Start-Windows.cmd --configure` from its folder. It backs up generated files before rebuilding them and keeps your instructions. The manual setup below remains available.
 
+Portable refreshes the model label from llama.cpp on launch, keeping the model ID and session history intact. Set `CLA_DISPLAY_NAME` to pin a label or use `--display-name` with install.py. Run `Start-Windows.cmd --configure` to reset a pinned label after clearing the variable or to change the model ID or context.
+
 ## What's new in 3.0
 
 - **Long tasks.** The agent distinguishes follow-ups, corrections and task changes. After compaction it restores open requirements, verification results and the next step. For example, “also add export” keeps the original task active. Say explicitly when you want to switch tasks.

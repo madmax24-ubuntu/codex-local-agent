@@ -2,6 +2,7 @@ import json
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 from argparse import Namespace
 from pathlib import Path
 
@@ -17,6 +18,19 @@ class InstallerTests(unittest.TestCase):
             120064, usable, install.advertised_for_exact_effective(usable, 95), 95, 113000,
             profile, "Russian", effort, levels, thinking, budgets, ["text"],
         )
+
+    def test_display_name(self):
+        args = install.parser().parse_args(["--non-interactive", "--model", "llm", "--context-window", "131072"])
+        with patch.object(install, "probe_models", return_value=[{"id": "llm"}]), patch.object(install, "request_json") as req:
+            req.return_value = {"model_path": "/models/Muse.gguf"}
+            self.assertEqual(install.build_settings(args).display_name, "Muse")
+            req.reset_mock()
+            args.display_name = "Manual"
+            self.assertEqual(install.build_settings(args).display_name, "Manual")
+            args.display_name = None
+            args.skip_probe = True
+            self.assertEqual(install.build_settings(args).display_name, "Local AI")
+            req.assert_not_called()
 
     def test_release_versions_match(self):
         root = Path(install.__file__).parent
