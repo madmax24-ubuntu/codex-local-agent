@@ -277,6 +277,7 @@ function promptInteractive(codexHome, vscodeRoot) {
   console.log("  [4] Quick Presets: 120k Qwen-VL (Full)");
   console.log("  [5] Quick Presets: 64k Text-Only (No Vision)");
   console.log("  [6] Quick Presets: 32k Fast Text (No Vision)");
+  console.log("  [7] Live Preview mode (auto / live / background), current: " + require("./live_preview").mode(codexHome));
   console.log("  [0] Exit without changes");
   console.log("--------------------------------------------------------");
 
@@ -285,9 +286,15 @@ function promptInteractive(codexHome, vscodeRoot) {
     output: process.stdout
   });
 
-  rl.question("Enter choice [0-6]: ", answer => {
+  rl.question("Enter choice [0-7]: ", answer => {
     const choice = answer.trim();
-    if (choice === "1") {
+    if (choice === "7") {
+      rl.question("1 Auto / 2 Live / 3 Background: ", v => {
+        try { console.log("Preview: " + require("./live_preview").setMode(codexHome, v.trim()) + ". Restart Portable for MCP changes."); }
+        catch (e) { console.error(e.message); }
+        rl.close();
+      });
+    } else if (choice === "1") {
       rl.question("Enter new context tokens (e.g. 120064, 128k, 64k, 32k): ", ctxStr => {
         const tokens = parseTokens(ctxStr);
         if (!tokens) {
@@ -321,6 +328,16 @@ function promptInteractive(codexHome, vscodeRoot) {
 }
 
 function main() {
+  if (process.argv[2] === "--preview") {
+    const live = require("./live_preview");
+    const { codexHome } = resolveDirectories();
+    if (!codexHome) {
+      console.error("Error: could not find codex-home directory");
+      process.exit(1);
+    }
+    console.log("Preview: " + (process.argv[3] ? live.setMode(codexHome, process.argv[3]) : live.mode(codexHome)));
+    return;
+  }
   const args = process.argv.slice(2);
   let requestedTokens = null;
   let visionToggle = null;

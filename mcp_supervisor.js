@@ -21,6 +21,9 @@ const restartBaseMs = Math.max(50, Number(process.env.MCP_SUPERVISOR_RESTART_BAS
 const restartMaxMs = Math.max(restartBaseMs, Number(process.env.MCP_SUPERVISOR_RESTART_MAX_MS || 10000));
 const maxRequestRetries = Math.max(0, Number(process.env.MCP_SUPERVISOR_MAX_REQUEST_RETRIES || 1));
 const name = process.env.MCP_SUPERVISOR_NAME || command;
+if (name === "playwright" && commandArgs.includes("--isolated") && commandArgs.includes("--headless") && require("./live_preview").mode() !== "background") {
+  commandArgs.splice(commandArgs.indexOf("--headless"), 1);
+}
 const logPath = process.env.MCP_SUPERVISOR_LOG || "";
 
 let child = null;

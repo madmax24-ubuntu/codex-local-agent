@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 
-VERSION = "3.1.0"
+VERSION = "3.2.0"
 MARKER = "generated_by_codex_proxy_llama_cpp"
 
 
@@ -415,7 +415,7 @@ def backup(path: Path) -> Path:
 
 def write_install(settings: Settings, force: bool, dry_run: bool) -> list[Path]:
     source_proxy = Path(__file__).resolve().with_name("proxy.js")
-    proxy_modules = ("visual_memory.js", "tool_catalog.js", "memory_graph.js", "mcp_dispatch.js", "adaptive_agent.js", "agent_team.js", "plan_mcp.js", "local_skill_catalog.js", "project_journal.js", "technical_lessons.js", "task_ledger.js", "skill_registry.js", "skill_workflow.js", "upstream_routes.js", "set_context_size.js")
+    proxy_modules = ("visual_memory.js", "tool_catalog.js", "memory_graph.js", "mcp_dispatch.js", "adaptive_agent.js", "agent_team.js", "plan_mcp.js", "live_preview.js", "preview_extension.js", "preview_package.py", "preview_scene.py", "local_skill_catalog.js", "project_journal.js", "technical_lessons.js", "task_ledger.js", "skill_registry.js", "skill_workflow.js", "upstream_routes.js", "set_context_size.js")
     source_mcp_supervisor = Path(__file__).resolve().with_name("mcp_supervisor.js")
     source_watchdog = Path(__file__).resolve().with_name("proxy_watchdog.ps1")
     if not source_proxy.exists():

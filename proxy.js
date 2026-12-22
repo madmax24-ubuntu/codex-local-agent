@@ -48,7 +48,7 @@ const team=new Team((()=>{
   catch {return 1;}
 })());
 
-const VERSION = "3.1.0";
+const VERSION = "3.2.0";
 const SELFTEST_MODE = process.argv.includes("--selftest");
 
 const HOST = process.env.CODEX_PROXY_HOST || "127.0.0.1";

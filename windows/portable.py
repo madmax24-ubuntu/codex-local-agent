@@ -58,7 +58,7 @@ def package(name):
     tmp = target.with_suffix(".part")
     for attempt in range(3):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "CodexLocalAgentSetup/3.1.0"})
+            req = urllib.request.Request(url, headers={"User-Agent": "CodexLocalAgentSetup/3.2.0"})
             with urllib.request.urlopen(req, timeout=150) as response, tmp.open("wb") as stream:
                 if not response.url.startswith("https://"):
                     raise ValueError("Insecure download redirect")
@@ -121,10 +121,25 @@ def setup_editor():
     manifest = VSCODE / "data/extensions" / ("openai.chatgpt-" + EXTENSION) / "package.json"
     if not manifest.is_file() or os.getenv("CLA_SETUP_ONLY") == "1":
         ensure_extension(expected)
+    ensure_preview_extension()
     version = subprocess.check_output([EXE, "--version"], text=True).strip()
     if version != "codex-cli " + CLI:
         raise RuntimeError("Unexpected Codex CLI version")
     print("Verified", expected, version)
+
+
+def ensure_preview_extension():
+    import preview_package
+    expected = f"{preview_package.ID}@{preview_package.VERSION}"
+    manifest = VSCODE / "data/extensions" / f"{preview_package.ID}-{preview_package.VERSION}" / "package.json"
+    if manifest.is_file() and os.getenv("CLA_SETUP_ONLY") != "1":
+        return
+    if expected in editor_cli("--list-extensions", "--show-versions").lower().splitlines():
+        return
+    with tempfile.TemporaryDirectory(dir=DATA) as stage:
+        vsix = preview_package.build_preview(stage, ROOT)
+        print("Installing " + expected, flush=True)
+        print(editor_cli("--install-extension", str(vsix), "--force"))
 
 
 def ensure_extension(expected):

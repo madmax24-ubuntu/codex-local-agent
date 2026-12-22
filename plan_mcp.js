@@ -2,6 +2,7 @@
 
 const readline = require("node:readline");
 const catalog = require("./tool_catalog");
+const preview = require("./live_preview");
 const statuses = ["pending", "in_progress", "completed"];
 const tool = {
   name: "update_plan",
@@ -33,7 +34,8 @@ function respond(request) {
     serverInfo: { name: "task-plan", version: "1.0.0" }
   };
   if (method === "ping") return {};
-  if (method === "tools/list") return { tools: process.env.CODEX_MCP_CATALOG === "full" ? [tool] : [tool, catalog.help] };
+  if (method === "tools/list") return { tools: [tool, ...(process.env.CODEX_MCP_CATALOG === "full" ? [] : [catalog.help]), preview.tool()] };
+  if (method === "tools/call" && params?.name === "live_preview") return preview.show(params.arguments);
   if (method === "tools/call" && params?.name === catalog.help.name && process.env.CODEX_MCP_CATALOG !== "full") return catalog.lookup(params.arguments?.name);
   if (method !== "tools/call" || params?.name !== tool.name) return null;
   const plan = params.arguments?.plan;
@@ -48,12 +50,12 @@ function respond(request) {
   return { content: [{ type: "text", text }] };
 }
 
-readline.createInterface({ input: process.stdin }).on("line", line => {
+readline.createInterface({ input: process.stdin }).on("line", async line => {
   let request;
   try {
-    request = JSON.parse(line);
+    request = JSON.parse(line.replace(/^\uFEFF/, ""));
     if (request.id == null) return;
-    const result = respond(request);
+    const result = await respond(request);
     const reply = result ? { result } : { error: { code: -32601, message: "Method not found" } };
     console.log(JSON.stringify({ jsonrpc: "2.0", id: request.id, ...reply }));
   } catch {
