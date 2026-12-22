@@ -56,10 +56,10 @@ class InstallerTests(unittest.TestCase):
             root = Path(temp) / "codex-home"
             settings = self.settings(root)
             files = install.write_install(settings, False, False)
-            self.assertEqual(len(files), 18)
+            self.assertEqual(len(files), 21)
             self.assertFalse((root / "upstream.local.json").exists())
             self.assertTrue((root / "proxy.js").exists())
-            for name in ("local_skill_catalog.js", "project_journal.js", "technical_lessons.js", "task_ledger.js", "skill_registry.js", "skill_workflow.js", "upstream_routes.js"):
+            for name in ("adaptive_agent.js", "agent_team.js", "plan_mcp.js", "local_skill_catalog.js", "project_journal.js", "technical_lessons.js", "task_ledger.js", "skill_registry.js", "skill_workflow.js", "upstream_routes.js"):
                 self.assertTrue((root / name).is_file())
             completed = subprocess.run(
                 ["node", str(root / "proxy.js"), "--selftest"],
@@ -101,6 +101,16 @@ class InstallerTests(unittest.TestCase):
                 self.assertIn(f"model_context_window = {window}", config)
                 self.assertIn(f"model_auto_compact_token_limit = {limit}", config)
 
+    def test_team_settings(self):
+        with tempfile.TemporaryDirectory() as temp:
+            for n in range(1, 5):
+                args = install.parser().parse_args(["--skip-probe", "--non-interactive", "--codex-home", temp, "--model", "llm", "--context-window", "131072", "--agent-limit", str(n), "--task-plan"])
+                config = install.render_config(install.build_settings(args))
+                self.assertIn(f"max_concurrent_threads_per_session = {n}", config)
+                self.assertIn("multi_agent = true", config)
+                self.assertIn("[mcp_servers.task_plan]", config)
+                self.assertIn("plan_mcp.js", config)
+
     def test_offline_settings(self):
         with tempfile.TemporaryDirectory() as temp:
             args = Namespace(
@@ -108,7 +118,7 @@ class InstallerTests(unittest.TestCase):
                 codex_home=temp, proxy_host="127.0.0.1", proxy_port=18181, context_window=32768,
                 usable_context=32000, effective_percent=95, auto_compact=24000, profile="generic",
                 language="", non_interactive=True, skip_probe=True, force=False, dry_run=True,
-                vision=False, subagents=True, user_input=True, windows_mxc=True,
+                vision=False, agent_limit=None, task_plan=False, subagents=True, user_input=True, windows_mxc=True,
             )
             settings = install.build_settings(args)
         self.assertEqual(settings.model, "offline-model")

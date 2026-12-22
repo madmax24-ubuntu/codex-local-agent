@@ -21,7 +21,7 @@ function load() {
   instance.filename=filename;
   instance.paths=Module._nodeModulePaths(path.dirname(filename));
   instance._compile(source.slice(0,source.lastIndexOf('if (process.argv.includes("--selftest"))'))+
-    "module.exports={rememberRetry,retryWireBody,captureTurnSuffixes,taskAdvice,duplicateReviewer,recentProgressEvidence,allowLedgerRetry,deliveryReport,saveCheckpoint,updateCheckpointSummary,ledgerWait,sendLedgerWait,completionProof,ledgers,trackRequirements,ledgerPolicy,ledgerDecision,prepareRequest,SseTranslator,buildCompactionContinuity,buildCompactionRecoverySummary}",filename);
+    "module.exports={boundedAssignment,rememberRetry,retryWireBody,captureTurnSuffixes,taskAdvice,duplicateReviewer,recentProgressEvidence,allowLedgerRetry,deliveryReport,saveCheckpoint,updateCheckpointSummary,ledgerWait,sendLedgerWait,completionProof,ledgers,trackRequirements,ledgerPolicy,ledgerDecision,prepareRequest,SseTranslator,buildCompactionContinuity,buildCompactionRecoverySummary}",filename);
   return instance.exports;
 }
 const file=path.join(root,"attachments","test-id","pasted-text.txt");
@@ -356,6 +356,140 @@ test("test exit marker is independent of trailing git status and diff",()=>{
   assert.ok(!completionProof(run("b",0,"; node other.js")).includes("tests"));
 });
 
+test("single new file instructions scope only the delegated work and keep explicit runtime checks",()=>{
+  const {boundedAssignment}=load();
+  for(const request of ["Создай только один новый файл test_import.py","Write only one new file tests.js"]){
+    assert.ok(boundedAssignment({request,child:true}));
+    assert.ok(!boundedAssignment({request,child:false}));
+    assert.ok(!boundedAssignment({request:request+". Проверь в браузере.",child:true}));
+  }
+});
+
+test("inspecting a file after a passing rerun preserves existing proof but cannot create or mask it",()=>{
+  const {completionProof}=load();
+  const cmd="python -m unittest discover -v";
+  const read=cmd+"; Write-Host '--- module ---'; Get-Content -Raw module.py";
+  const ok="Process exited with code 0\nOutput:\nRan 3 tests in 0.000s\n\nOK\n--- module ---\n";
+  const prior=completionProof(pair("first","exec_command",{cmd},ok));
+  const test=(command,out=ok,proof=prior)=>completionProof(pair("next","exec_command",{cmd:command},out),proof);
+  assert.ok(test(read).includes("tests"));
+  assert.ok(!test(read,ok,[]).includes("tests"));
+  assert.ok(!test(read+"; Set-Content module.py x").includes("tests"));
+  assert.ok(!test(read,ok.replace("OK","FAILED (failures=1)")).includes("tests"));
+});
+
+test("a missing unittest selector requires a successful rerun of its module in the same workspace",()=>{
+  const api=load();
+  const {completionProof}=api;
+  const run=(cmd,out,workdir="app")=>pair(cmd,"exec_command",{cmd:"python -m unittest "+cmd,workdir},out);
+  const failed="Process exited with code 1\nOutput:\nunittest.loader._FailedTest.Bad\nAttributeError: module 'test_users' has no attribute 'Bad'\nRan 1 test in 0.000s\nFAILED (errors=1)";
+  const ok="Process exited with code 0\nOutput:\nRan 12 tests in 0.1s\nOK";
+  const prior=completionProof(run("test_users.Bad -v",failed));
+  const archived=make([user("Проверь тесты"),...run("test_users.Bad -v",failed)],"legacy-suite");
+  const legacy=completionProof(run("test_users.Bad -v",failed.replace("unittest.loader._FailedTest","AssertionError")));
+  const summary=api.buildCompactionRecoverySummary(archived,{...api.buildCompactionContinuity(archived),completionProof:legacy});
+  api.updateCheckpointSummary(api.saveCheckpoint("compaction",{request:archived,continuity:{completionProof:legacy}}),summary);
+  const replay=(thread,cmd)=>api.buildCompactionContinuity(make([user(summary),...run(cmd,ok)],thread)).completionProof;
+  assert.ok(replay("legacy-suite","test_login").includes("failed-tests"));
+  assert.ok(replay("other-suite","test_users -v").includes("failed-tests"));
+  assert.ok(replay("legacy-suite","test_users -v").includes("tests"));
+  const second=make([user(summary),...run("test_login",ok)],"legacy-suite");
+  const next=summary+"\n- Earlier checks retained";
+  api.updateCheckpointSummary(api.saveCheckpoint("compaction",{request:second,continuity:{completionProof:legacy}}),next);
+  assert.ok(api.buildCompactionContinuity(make([user(next),...run("test_users -v",ok)],"legacy-suite")).completionProof.includes("tests"));
+  for(const [cmd,accepted] of [["test_users -v",true],["test_login",false]]) {
+    const request=make([user(next),...run(cmd,ok)],"legacy-suite");
+    const last=next+"\n- Archived run "+cmd;
+    api.updateCheckpointSummary(api.saveCheckpoint("compaction",{request,continuity:{completionProof:legacy}}),last);
+    const restored=api.buildCompactionContinuity(make([user(last)],"legacy-suite")).completionProof;
+    assert.equal(restored.includes("tests"),accepted);
+    assert.equal(restored.includes("failed-tests"),!accepted);
+  }
+  assert.ok(prior.includes("failed-tests"));
+  for(const other of [run("test_login",ok),run("test_users.Valid",ok),run("test_users",ok,"other")])
+    assert.ok(completionProof(other,prior).includes("failed-tests"));
+  assert.ok(completionProof(run("test_login test_users -v",ok),prior).includes("tests"));
+  for (const code of [0,1]) {
+    const marked=run('test_users -v; echo "unittest_exit=$LASTEXITCODE"',ok+"\nunittest_exit="+code);
+    const l=new TaskLedger(root,"named-marker-"+code).open({identity:"suite",source:"1. Add import\n2. Verify restart"});
+    l.ingest(marked,item=>item.output,()=>false);
+    assert.equal(!!l.state.observed,code===0);
+    assert.equal(completionProof(marked,prior).includes("tests"),code===0);
+  }
+  const actual=completionProof(run("test_users.Bad -v",failed.replace("unittest.loader._FailedTest","AssertionError")));
+  assert.ok(completionProof(run("test_users -v",ok),actual).includes("failed-tests"));
+});
+
+test("shorter local recap preserves verified evidence until a failure, edit or reviewer correction",()=>{
+  const l=new TaskLedger(root,"recap").open({identity:"recap",source:"1. Проверь и закрой помощников.\n2. Ответь по-русски."});
+  const recap="R1 PASS результаты сверены, оба агента закрыты через close_agent\nR2 PASS все ответы пользователю даны по-русски, включая этот отчёт.";
+  l.state.check="completed";
+  l.state.reviewRequired=false;
+  l.assess("R1 PASS close_agent returned 2 completed results\nR2 PASS итоговый отчёт содержит русский текст",false);
+  assert.equal(l.pending().length,0);
+  const verified=JSON.stringify(l.state.items);
+  l.assess(recap,false);
+  assert.equal(JSON.stringify(l.state.items),verified);
+  l.assess("R1 OPEN один помощник не закрыт",false);
+  assert.deepEqual(l.pending().map(r=>r.id),["R1"]);
+  l.assess("R2 OPEN report is in English",true);
+  assert.equal(l.pending().length,2);
+  l.assess("R1 PASS close_agent returned 2 completed results",false);
+  l.change(["main.py"]);
+  l.state.check="checked";
+  l.assess(recap,false);
+  assert.equal(l.pending().length,2);
+});
+
+test("unittest requires a real passing run and rejects empty, skipped and failed suites",()=>{
+  const cmd='python -m unittest test_monitor 2>&1 | Select-Object -Last 3; echo "EXIT=$LASTEXITCODE"';
+  for(const [i,code,ok] of [[1,"0",true],[2,"1",false],[3,"0\nEXIT=1",false]]){
+    const ledger=new TaskLedger(root,"markers-"+i).open({identity:"suite",source:"1. Add import\n2. Verify restart"});
+    ledger.ingest(pair("tests","exec_command",{cmd},"Process exited with code 0\nOutput:\nRan 31 tests in 2.953s\nOK\nEXIT="+code),item=>item.output,()=>false);
+    assert.equal(!!ledger.state.observed,ok);
+  }
+  for(const [i,n,status,ok] of [[1,30,"OK",true],[2,0,"OK",false],[3,2,"OK (skipped=2)",false],[4,2,"FAILED (failures=1)",false]]){
+    const ledger=new TaskLedger(root,"unittest-"+i).open({identity:"suite",source:"1. Add import\n2. Verify restart"});
+    ledger.ingest(pair("tests","exec_command",{cmd:"python -m unittest discover -s tests"},
+      "Process exited with code 0\nOutput:\nRan "+n+" tests in 0.612s\n\n"+status),item=>item.output,()=>false);
+    assert.equal(!!ledger.state.observed,ok);
+  }
+});
+
+test("resume does not create requirements and logged results require a passing score and exit",()=>{
+  const spec={identity:"id",source:"1. Добавь фильтры\n2. Проверь загрузку"};
+  const count=new TaskLedger(root,"resume-only").open(spec).state.items.length;
+  const next=new TaskLedger(root,"resume-only").open({...spec,updates:["Продолжай с места остановки. Добавь поиск."]});
+  assert.equal(next.state.items.length,count+1);
+  assert.match(JSON.stringify(next.state.items.at(-1)),/Добавь поиск/);
+  for(const [exit,passed,ok] of [[0,35,true],[1,35,false],[0,33,false]]){
+    const ledger=new TaskLedger(root,"report-"+exit+"-"+passed).open(spec);
+    ledger.ingest(pair("run","exec_command",{cmd:'$env:XYZ="a"; python check.py *> check.log; Write-Host "EXIT=$LASTEXITCODE"; Get-Content check.log'},
+      "Process exited with code 0\nOutput:\nEXIT="+exit+"\nИТОГ: "+passed+"/35"),item=>item.output,()=>false);
+    assert.equal(!!ledger.state.observed,ok);
+  }
+});
+
+test("total helper budget and process evidence survive truncation, replay and restart",()=>{
+  const api=load();
+  for(const [key,limit,extra] of [["total","ровно 2 субагента за задачу",false],["parallel","не более 2 субагентов одновременно",true]]){
+    const input=[user("Исправь экспорт. Используй "+limit+".\n1. Добавь json\n2. Добавь csv\n3. Проверь импорт"),...edit("start")];
+    for (const id of ["one","two"]) input.push(...pair("spawn-"+id,"spawn_agent",{message:"Проверь код"},{agent_id:id}),
+      ...pair("close-"+id,"close_agent",{target:id},{previous_status:{completed:"Reviewed"}}));
+    input.push(...pair("plan-mid","mcp__task_plan__update_plan",{plan:[{step:"Проверка",status:"completed"}]},"All steps marked complete"));
+    for(let i=0;i<36;i++)input.push(...edit("change"+i));
+    input.push(...pair("browser","exec_command",{cmd:'python tests/browser_check.py > check.log; Write-Host "EXIT=$LASTEXITCODE"; Select-String -Path check.log -Pattern passed'},
+      "Process exited with code 0\nOutput:\nEXIT=0\ncheck.log:27:passed: 25, failed: 0"));
+    for(const instance of [api,load()]){
+      const {ledger,call}=send(instance,make(input,"cap-"+key),"Готово. Реальных блокеров не осталось.");
+      assert.equal(ledger.state.helperIds.length,2);
+      assert.equal(ledger.state.observed,true);
+      assert.match(ledger.audit(),/spawn_agent=2, close_agent=2, task_plan.update_plan accepted/);
+      assert.equal(call?.name==="spawn_agent",extra);
+    }
+  }
+});
+
 test("installer authorization, stale reviewer results and failed post-review tests",()=>{
   const api=load();
   const request=user("Исправь экспорт.\n1. Добавь json\n2. Добавь csv\n3. Проверь импорт");
@@ -651,6 +785,10 @@ test("retry guidance stays on the wire only with its matching branch, tool call 
   assert.equal(tr.retryCallId,"call1");
   api.rememberRetry(wire(start).scope,tr.retryCallId,tail);
   const next=wire(raw);
+  const progress=[...start,{type:"reasoning"},{type:"message",role:"assistant",content:"Проверяю."},...first];
+  assert.deepEqual(wire(progress).body.input,[...start,...tail,...progress.slice(1)]);
+  const image={type:"message",role:"user",content:[{type:"input_image",image_url:"data:image/png;base64,"+"A".repeat(1000000)}]};
+  assert.deepEqual(wire([...raw,image]).body.input,[...next.body.input,image]);
   assert.deepEqual(next.body.input,[...start,...tail,...raw.slice(1)]);
   assert.equal(raw.length,4);
   api.rememberRetry(next.scope,"call2",[tail[1]]);
@@ -658,6 +796,26 @@ test("retry guidance stays on the wire only with its matching branch, tool call 
   for (const input of [[...start,first[0]],[...start,...second],[user("Changed"),...first],[...start,user("Stop"),...first]])
     assert.deepEqual(wire(input).body.input,input);
   assert.deepEqual(wire(raw,"another").body.input,raw);
+  const lengthy=[user("Review "+"R".repeat(9300))];
+  api.rememberRetry(wire(start,"long-review").scope,"call1",lengthy);
+  assert.deepEqual(wire(raw,"long-review").body.input,[...start,...lengthy,...raw.slice(1)]);
+  api.rememberRetry(wire(start,"oversize").scope,"call1",[user("R".repeat(25000))]);
+  assert.deepEqual(wire(raw,"oversize").body.input,raw);
+  api.rememberRetry(wire(start,"chain").scope,"call1",[...tail,...tail]);
+  assert.deepEqual(wire(raw,"chain").body.input,[...start,...tail,...tail,...raw.slice(1)]);
+  const stages=[...raw];
+  const expanded=[...start];
+  for(let i=0;i<3;i++){
+    const review=[user("R".repeat([11000,12100,3150][i]))];
+    const prefix=i?stages:start;
+    const step=i?pair("step"+i,"exec_command",{cmd:"check"+i},"ok"):raw.slice(1);
+    api.rememberRetry(wire(prefix,"reviews").scope,i?"step"+i:"call1",review);
+    if(i) stages.push(...step);
+    expanded.push(...review,...step);
+    assert.deepEqual(wire(stages,"reviews").body.input,expanded);
+  }
+  const full=[...stages,user("x".repeat(900000))];
+  assert.equal(wire(full,"reviews").body.input.length,full.length);
   assert.deepEqual(wire(raw,"").body.input,raw);
   api.rememberRetry(wire(start).scope,null,tail,"Verified");
   const final=[...start,{type:"message",role:"assistant",content:[{type:"output_text",text:"Verified"}]},user("Next")];
@@ -761,6 +919,29 @@ test("old attached task from authoritative checkpoint survives a short Russian r
   const again=restore(load(),[user("Продолжай основное задание")],"old");
   assert.equal(again.ledger.state.key,v.ledger.state.key);
   assert.match(again.ledger.audit(),/Проверь экспорт/);
+});
+
+test("baseline observations stay with the fix, numbered targets remain independent",()=>{
+  for (const [i,source,count] of [
+    [1,"В проекте один тест падает. Исправь таймер. Запусти тесты.",2],
+    [2,"Two tests are failing. Fix the timer. Verify the result.",2],
+    [3,"1. One test fails.\n2. Fix the timer.\n3. Run tests.",3],
+    [4,"Один тест должен падать. Исправь отчёт. Запусти тесты.",3]
+  ]){
+    const l=new TaskLedger(root,"baseline-"+i).open({identity:"task",source});
+    assert.equal(l.state.items.length,count);
+    if(count===2) assert.ok(l.state.items[0].body.includes(source.split(". ")[1]));
+  }
+});
+
+test("explicit solo wording also excludes automatic review on a fresh task",()=>{
+  const api=load();
+  for(const [i,text] of ["Работай только здесь, без помощников, сети и git.","Без сети и делегирования.","Work without helpers or git.","No delegation."].entries()){
+    const {ledger}=restore(api,[user("Исправь таймер. "+text+"\n1. Проверь переход\n2. Исправь остаток\n3. Запусти тесты")],"solo-"+i);
+    assert.ok(!ledger.spawn);
+    assert.ok(!ledger.state.reviewRequired);
+  }
+  assert.ok(restore(api,[user("Исправь таймер. No helper functions.\n1. Проверь переход\n2. Исправь остаток\n3. Запусти тесты")],"helper-fns").ledger.spawn);
 });
 
 test("restored amendments survive a restart and suppress delegation, retries stay bounded per request",()=>{

@@ -53,7 +53,8 @@ const net = require("node:net");
 
 const { setTimeout: delay } = require("node:timers/promises");
 
-test("proxy learns only from verified repairs, isolates projects and rejects bad fixes", { timeout: 90_000 }, async () => {
+test("proxy learns only from verified repairs, isolates projects and rejects bad fixes", { timeout: 25_000 }, async () => {
+  let answer="Готово.";
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "qwen-project-continuity-"));
   const socket = net.createServer().listen(0, "127.0.0.1");
   await once(socket, "listening");
@@ -68,7 +69,7 @@ test("proxy learns only from verified repairs, isolates projects and rejects bad
       outbound.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
     }
     res.setHeader("content-type", "application/json");
-    res.end(JSON.stringify({ status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Готово." }] }] }));
+    res.end(JSON.stringify({ status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: answer }] }] }));
   }).listen(0, "127.0.0.1");
   await once(upstream, "listening");
   let proc;
@@ -136,6 +137,11 @@ test("proxy learns only from verified repairs, isolates projects and rejects bad
     await request([...lessonInput,...error,...edit,...command("other","npm test","Exit code: 0\n2 passed")],"wrong-command");
     await request([...lessonInput,...error,{...edit[0],input:edit[0].input.replace("app.py","test_app.py")},edit[1],...pass],"test-edited");
     const votes = () => fs.existsSync(technicalFile) ? JSON.parse(fs.readFileSync(technicalFile,"utf8")).events : [];
+    for (const [thread,draft] of [["partial","Часть импорта оставил на потом."],["uncertain","I am unsure whether it actually fixes the issue."]]) {
+      answer=draft;
+      assert.match(await request([...lessonInput,...error,...edit,...pass],thread),/не подтвердил завершение/);
+    }
+    answer="Готово.";
     assert.equal(votes().filter(x=>x.vote===1).length,0);
     await request([...lessonInput,...error,...edit,...pass],"corrected");
     assert.equal(votes().filter(x=>x.vote===1).length,1);

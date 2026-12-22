@@ -11,7 +11,7 @@ const path = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
 const test = require("node:test");
 
-test("project plan, reviewer, tools and cold memory survive repeated compactions and restarts", { timeout: 240_000 }, async t => {
+test("project plan, reviewer, tools and cold memory survive repeated compactions and restarts", { timeout: 125_000 }, async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "qwen-project-continuity-"));
   const socket = net.createServer().listen(0, "127.0.0.1");
   await once(socket, "listening");
@@ -279,6 +279,57 @@ test("project plan, reviewer, tools and cold memory survive repeated compactions
       return [{type:"function_call",name,arguments:JSON.stringify(args),call_id},
         {type:"function_call_output",output:typeof output==="string"?output:JSON.stringify(output),call_id}];
     };
+    await t.test("SSE and JSON use the same evidence, bounded follow-up and truthful terminal report",async()=>{
+      const patch=result("apply_patch",{input:"edit fee.js"},"Success. Updated the following files:\nM fee.js");
+      const tests=result("exec_command",{cmd:"npm test"},"Exit code: 0\n3 passed");
+      for (const stream of [true,false]) {
+        async function trial(id,answers,attempts,{query="Исправь округление в fee.js",tool=false,checks=tests,edits=patch}={}) {
+          terminalJson=!stream;
+          terminalFixture=answers[0];
+          fixtureQueue=answers.slice(1);
+          resumedTool=tool;
+          const before=outbound.length;
+          const response=await fetch(origin+"/v1/responses",{method:"POST",headers:{"content-type":"application/json"},
+            body:JSON.stringify({input:[user(query),...edits,...checks],model:"llm",tools:[fn("exec_command")],stream,
+              client_metadata:{thread_id:"audit-"+stream+"-"+id,turn_id:"run-"+id}}),signal:AbortSignal.timeout(6000)});
+          const text=await response.text();
+          assert.equal(response.status,200);
+          assert.equal(outbound.length-before,attempts,id+" "+stream);
+          const requests=outbound.slice(before);
+          for (const r of requests.slice(1)) {
+            assert.deepEqual(r.input.slice(0,requests[0].input.length),requests[0].input);
+            assert.deepEqual(r.tools,requests[0].tools);
+          }
+          if (tool) assert.match(text,/"name":"exec_command"/);
+          return text;
+        }
+        try {
+          const weak="Не уверен, что ошибка исчезла.";
+          const later="Целые проверил. Дробные оставил на потом.";
+          const ok="Исправил округление. Три теста прошли.";
+          await trial("verified",[ok],1);
+          await trial("docs",["Исправил округление. Документацию не менял."],1,{query:"Исправь округление в fee.js. Документацию не меняй."});
+          await trial("question",["Какое правило округления применить?"],1);
+          await trial("stop",["Блокер: нет доступа к серверу."],1);
+          await trial("unsure",[weak],2,{tool:true});
+          await trial("english",["I am unsure whether this actually fixes it."],2,{tool:true,query:"Fix rounding in fee.js"});
+          await trial("unchecked",["Готово."],2,{tool:true,checks:[]});
+          await trial("unstarted",["Готово."],2,{tool:true,checks:[],edits:[]});
+          await trial("no-tests",["Исправил округление. Тесты не запускал."],1,{checks:[],query:"Исправь округление в fee.js без тестов."});
+          await trial("quoted",["Ошибка с текстом «не уверен» устранена. Тесты прошли."],1);
+          await trial("failed",["Тесты прошли.","Всё работает."],3,{tool:true,checks:result("exec_command",{cmd:"npm test"},"Exit code: 1\n1 failed")});
+          await trial("forbidden",["Исправил округление. Тесты не запускал."],1,{checks:[],query:"Исправь округление в fee.js. Тесты не запускай."});
+          await trial("deferred",[later,"Готово."],3,{tool:true});
+          assert.match(await trial("repeat",[later,later,later],3),/не подтвердил завершение/);
+          assert.match(await trial("ambiguous",[weak,weak],2),/не подтвердил завершение/);
+          assert.doesNotMatch(await trial("confirmed",[weak,ok],2),/не подтвердил завершение/);
+        } finally {
+          terminalJson=resumedTool=false;
+          terminalFixture="";
+          fixtureQueue=[];
+        }
+      }
+    });
     const steps = ["Изучить структуру","Реализовать экспорт","Проверка субагентом","Запустить тесты","Проверить сортировку"];
     const plan = n => result("update_plan",{plan:steps.map((step,i)=>({step,status:i<n?"completed":i===n?"in_progress":"pending"}))},"Plan updated");
     const root = user("Исправь экспорт данных и запусти тесты с проверкой субагентом. Коммит не делай.");

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 
-VERSION = "2.2.1"
+VERSION = "3.0.0"
 MARKER = "generated_by_codex_proxy_llama_cpp"
 
 
@@ -42,6 +42,8 @@ class Settings:
     reasoning_budgets: dict[str, int]
     input_modalities: list[str]
     subagents: bool = False
+    agent_limit: int = 1
+    task_plan: bool = False
     user_input: bool = False
     windows_mxc: bool = False
 
@@ -176,7 +178,7 @@ def render_config(settings: Settings) -> str:
     )
     instructions = language_instruction(settings.language)
     if settings.subagents:
-        instructions += "\nUse at most one subagent for a bounded independent review when requested or when a second opinion materially helps. Give it success criteria, verify its findings, and close it. Do not have both agents edit the same files."
+        instructions += "\nUse a subagent for review or independent work when useful and allowed. Respect the configured concurrency limit. Give each helper a distinct scope, verify results and close finished helpers. Continue independent work while they run."
     if settings.user_input:
         instructions += (
             "\nUse the available native question tool (message_user__request_user_input or request_user_input) "
@@ -226,8 +228,10 @@ def render_config(settings: Settings) -> str:
     if settings.user_input:
         lines.insert(lines.index("[features]") + 1, "default_mode_request_user_input = true")
     if settings.subagents:
-        lines.extend(["[agents]", "enabled = true", "max_concurrent_threads_per_session = 1", "max_depth = 1",
+        lines.extend(["[agents]", "enabled = true", f"max_concurrent_threads_per_session = {settings.agent_limit}", "max_depth = 1",
                       'default_subagent_reasoning_effort = "low"', ""])
+    if settings.task_plan:
+        lines.extend(["[mcp_servers.task_plan]", 'command = "node"', "args = [" + toml_string(str(settings.codex_home / "plan_mcp.js")) + "]", ""])
     if settings.windows_mxc:
         lines.insert(1, 'default_permissions = ":workspace"')
         lines.extend(["[windows]", 'sandbox = "mxc"', ""])
@@ -389,7 +393,7 @@ def backup(path: Path) -> Path:
 
 def write_install(settings: Settings, force: bool, dry_run: bool) -> list[Path]:
     source_proxy = Path(__file__).resolve().with_name("proxy.js")
-    proxy_modules = ("local_skill_catalog.js", "project_journal.js", "technical_lessons.js", "task_ledger.js", "skill_registry.js", "skill_workflow.js", "upstream_routes.js", "set_context_size.js")
+    proxy_modules = ("adaptive_agent.js", "agent_team.js", "plan_mcp.js", "local_skill_catalog.js", "project_journal.js", "technical_lessons.js", "task_ledger.js", "skill_registry.js", "skill_workflow.js", "upstream_routes.js", "set_context_size.js")
     source_mcp_supervisor = Path(__file__).resolve().with_name("mcp_supervisor.js")
     source_watchdog = Path(__file__).resolve().with_name("proxy_watchdog.ps1")
     if not source_proxy.exists():
@@ -472,7 +476,7 @@ def build_settings(args: argparse.Namespace) -> Settings:
     modalities = ["text", "image"] if args.vision or "multimodal" in capabilities or "vision" in capabilities else ["text"]
     return Settings(upstream, model_id, display_name, codex_home, args.proxy_host, port, live, usable,
                     advertised, percent, auto_compact, profile, language, effort, levels, thinking_mode, budgets, modalities,
-                    subagents=args.subagents, user_input=args.user_input, windows_mxc=args.windows_mxc)
+                    task_plan=args.task_plan, subagents=args.subagents or args.agent_limit is not None, agent_limit=args.agent_limit or 1, user_input=args.user_input, windows_mxc=args.windows_mxc)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -490,6 +494,8 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--profile", choices=["auto", "qwen", "generic"], default="auto")
     result.add_argument("--language", default="")
     result.add_argument("--vision", action="store_true", help="declare image input support in the Codex model catalog")
+    result.add_argument("--task-plan", action="store_true", help="enable the bundled task plan MCP server")
+    result.add_argument("--agent-limit", type=int, choices=range(1, 5), help="enable subagents and set maximum concurrency (1-4)")
     result.add_argument("--subagents", action="store_true", help="enable one native Codex subagent at a time")
     result.add_argument("--user-input", action="store_true", help="enable native clarification cards in Default mode")
     result.add_argument("--windows-mxc", action="store_true", help="configure MXC with Workspace permissions on compatible Windows Codex")

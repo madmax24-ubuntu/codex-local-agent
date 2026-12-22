@@ -7,6 +7,7 @@ const { createHash, randomBytes } = require("node:crypto");
 const hash = value => createHash("sha256").update(value).digest("hex").slice(0, 24);
 const day = 86400000;
 const rules = {
+  signature: [/(?!)/,/(?!)/,"The same check previously recovered from a matching diagnostic in this project. Reproduce the current failure first, verify its cause and rerun that check."],
   patch: [/verification failed|failed to find expected lines|invalid (?:patch|hunk)|patch does not apply/i, /apply.patch|патч|правк.{0,12}файл/i, "Patch context mismatch. Check the current target lines and line endings, adjust the hunk and verify the resulting diff."],
   schema: [/invalid (?:arguments|params)|invalid_type|missing required|unknown field|schema validation|unexpected keyword argument/i, /mcp|схем. аргумент|tool arguments/i, "Tool arguments did not match the schema. Inspect the currently exposed parameters and types before changing the call."],
   dependency: [/ModuleNotFoundError|Cannot find (?:module|package)|ERR_MODULE_NOT_FOUND|ImportError|could not resolve dependency/i, /importerror|modulenotfound|cannot find module|зависимост|dependencies|dependency/i, "Module resolution failed. Compare the active runtime, imports, lockfile and installed dependencies before retrying the original check."],
@@ -17,6 +18,9 @@ const rules = {
 };
 const fixes = {
   imports: "A change to import statements preceded a passing check.",
+  lifecycle: "A resource cleanup or lifecycle change preceded a passing check. Check ownership and restoration.",
+  timing: "A change to asynchronous sequencing preceded a passing check. Verify completion order.",
+  mapping: "A data conversion change preceded a passing check. Compare the input and output contracts.",
   guard: "A conditional or input guard changed before the check passed.",
   manifest: "A dependency manifest changed before the check passed.",
   source: "After a source edit the same check passed.",
@@ -45,7 +49,7 @@ function checkKey(call, command) {
 const probeOnly = cmd => /(?:^|\s)(?:--(?:help|version|collect-only|list-tests|listTests|dry-run|no-run|list)|-h|-list|--co)(?:\s|=|$)/.test(cmd);
 const suiteCommand = cmd => /^(?:(?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run\s+)?test(?::[\w-]+)*|(?:cargo|go|dotnet|deno)\s+test|(?:python3?|py)\s+-m\s+(?:pytest|unittest)|pytest|node\s+(?:--test|[^\s]*?(?:test|spec)[^\s]*\.[cm]?js)|(?:(?:npx|pnpm exec|yarn)\s+)?(?:jest|vitest|mocha|playwright\s+test))(?=[\s;&|]|$)/i.test(cmd);
 const emptySuite = text => /(?:\bno tests (?:ran|found|collected)|\b(?:ran 0 tests|0 tests collected|0 passed)\b|^(?:ℹ |# )?(?:tests|pass)\s+0\s*$|^\s*(?:=+\s*)?\d+ skipped(?: in [\d.]+s)?(?:\s*=+)?\s*$|\[no test files\])/im.test(text) &&
-  !/(?:\b[1-9]\d* passed\b|^ok\s+\S|^(?:ℹ |# )?pass\s+[1-9]\d*\s*$)/im.test(text);
+  !/(?:\b[1-9]\d* (?:passed|failed)\b|^ok\s+\S|^(?:ℹ |# )?(?:pass|fail)\s+[1-9]\d*\s*$)/im.test(text);
 function toolStatus(text) {
   if (!text.includes("{")) return "";
   const marker = /^Output:[ \t]*\r?\n/m.exec(text.slice(0,700));
@@ -70,6 +74,10 @@ const unavailable = text => /command not found|CommandNotFoundException|is not r
 function diagnostic(call, text, api) {
   const name = call.name || "";
   const header = text.slice(0,700).split(/^Output:.*$/m,1)[0];
+  if ((name.startsWith("mcp__") || call.namespace?.startsWith("mcp__")) &&
+      /^MCP tool call cancelled: interactive approval is unavailable in exec mode\s*$/im.test(text) &&
+      !/user cancel|interrupted by user/i.test(text))
+    return "Interactive approval is unavailable for this MCP call. Do not retry it or bypass approval. For an independent check use permitted project tests or an installed test runner within the sandbox (e.g. Python or Node Playwright for local browser checks). Otherwise state what remains unverified.";
   if (!text.trim() || /Process running with session|user cancel|tool call cancel|interrupted by user/i.test(header)) return "";
   const mcp = name.startsWith("mcp__") || call.namespace?.startsWith("mcp__");
   if (mcp) {
@@ -82,6 +90,9 @@ function diagnostic(call, text, api) {
     if (!/^(?:shell_command|exec_command|write_stdin|run_tests|test_runner)$/.test(name)) return "";
     const cmd = api.shellCommandText(typeof call.arguments === "string" ? call.arguments : JSON.stringify(call.arguments)).trim();
     if (probeOnly(cmd) || toolStatus(text) === "pending") return "";
+    if (/^(?:node|python3?|py|deno|bun)\s+/i.test(cmd) &&
+        /^ERROR:\s*(?:Error:\s*)?(?:timeout\b|timed out\b|TimeoutError\b)[^\n]*\r?\n\s+at\s+/im.test(text))
+      return "The tool logged a runtime timeout. Exit zero alone cannot verify the result. Check the actual assertions and process cleanup. If the same method keeps failing, switch to another permitted test runner instead of repeating setup.";
     const check = /^(?:run_tests|test_runner)$/.test(name) || suiteCommand(cmd) || /^(?:(?:npm|pnpm|yarn|cargo|dotnet|go)\s+(?:run\s+)?(?:build|check|lint)|node\s+--check)(?=\s|$)/i.test(cmd);
     if (check && emptySuite(text)) return "No passing test observed. Check discovery, working directory and filters before claiming verification.";
     if (!api.failedCheck(header) && !(check && api.failedCheck(text))) return "";
@@ -107,7 +118,10 @@ function operation(call, api) {
       /^\+.*(?:\.skip\b|\.only\b|xfail|@Ignore|skipTest|\.todo\b|@ts-ignore|noqa|eslint-disable|#\s*type:\s*ignore)/im.test(delta);
     const change = /^(?:\+|-)\s*(?:import |from |(?:const|let|var) .*require\()/m.test(delta) ? "imports"
       : /^\+.*(?:\btypeof\b|\bif\b|\bis None\b|\?\?|\?\.)/m.test(delta) ? "guard"
-      : files.some(f => /(?:package\.json|requirements.*\.txt|pyproject\.toml|Cargo\.toml|go\.mod)$/i.test(f)) ? "manifest" : "source";
+      : files.some(f => /(?:package\.json|requirements.*\.txt|pyproject\.toml|Cargo\.toml|go\.mod)$/i.test(f)) ? "manifest"
+      : /^\+.*\b(?:dispose|destroy|cleanup|release|restore|unsubscribe|close)\s*\(/im.test(delta) ? "lifecycle"
+      : /^\+.*\b(?:await|Promise|asyncio|async|join)\b/m.test(delta) ? "timing"
+      : /^\+.*\b(?:map|parse|decode|encode|serialize|deserialize|convert)\s*\(/im.test(delta) ? "mapping" : "source";
     return files.length ? { unsafe, change, key: hash("patch:" + files.sort().join("\n")), runner: "other", mode: "patch", args: hash(patch) } : null;
   }
   if (name.startsWith("mcp__") || call.namespace?.startsWith("mcp__")) {
@@ -119,6 +133,14 @@ function operation(call, api) {
   if (/[;&|<>\r\n]/.test(cmd) || !suiteCommand(cmd) && !/^(?:(?:npm|pnpm|yarn)(?:\.cmd)?\s+(?:run\s+)?(?:build|check|lint)|(?:cargo|dotnet|go)\s+(?:build|check)|(?:python3?|py)\s+-m\s+py_compile|node\s+(?:--check|[^\s]*?check[^\s]*\.m?js))(?=\s|$)/i.test(cmd)) return null;
   if (probeOnly(cmd)) return null;
   return { key: checkKey(call, cmd), runner: runType(cmd), mode: "check", args: hash(cmd) };
+}
+
+function errorFingerprint(op,text) {
+  if (op.mode!=="check" || emptySuite(text) || unavailable(text) || /(?:access denied|permission denied|cancelled(?![ \t]+0[ \t]*\r?$)|time[ -]?out|timed out|transport closed|requires approval|ECONN|ENOTFOUND)/im.test(text)) return;
+  const line=text.split(/\r?\n/).find(x=>x.length>=10 && /(?:\w+(?:Error|Exception)\b|\b(?:error|fatal|panic|failed|failure)\s*[:[(]|ошибк[аи]:)/iu.test(x));
+  if (!line) return;
+  const normalized=line.toLowerCase().replace(/0x[a-f0-9]{6,}|\bline \d+|:\d+:\d+\b/g,"#").replace(/\s+/g," ").trim().slice(0,320);
+  return hash(op.key+"|"+normalized);
 }
 
 function inspect(scope, prior, api) {
@@ -174,15 +196,18 @@ function inspect(scope, prior, api) {
     }
     if (op.mode === "check" && passed && op.editAtCall === edits) lastCheck = edits;
     if (failure) {
-      const kind = op.mode === "check" ? Object.keys(rules).slice(2).find(k => rules[k][0].test(text)) : rules[op.mode][0].test(text) && op.mode;
+      const known=op.mode==="check" ? Object.keys(rules).find(k=>!["signature","patch","schema"].includes(k) && rules[k][0].test(text)) : rules[op.mode][0].test(text) && op.mode;
+      const fingerprint=!known && errorFingerprint(op,text);
+      const kind=known || (fingerprint && "signature");
       if (!kind) {
         records.delete(op.key);
         continue;
       }
       const record = { key: op.key, kind, runner: op.runner, args: op.args, at: edits, solved: false };
-      if (priorFail?.kind === kind && (priorFail.solved || priorFail.relapsed || (op.mode === "check" ? priorFail.at < edits : priorFail.args !== op.args))) record.relapsed = true;
+      if (fingerprint) record.fingerprint=fingerprint;
+      if (priorFail?.kind === kind && priorFail.fingerprint===record.fingerprint && (priorFail.solved || priorFail.relapsed || (op.mode === "check" ? priorFail.at < edits : priorFail.args !== op.args))) record.relapsed = true;
       records.set(op.key, record);
-      issue = { kind, index, runner: op.runner };
+      issue = { kind, index, runner: op.runner, fingerprint:record.fingerprint };
     } else if (passed && priorFail && (op.mode === "check" ? edits > priorFail.at && op.editAtCall === edits : priorFail.args !== op.args)) {
       priorFail.solved = true;
       priorFail.action = op.mode === "patch" ? "hunk" : op.mode === "schema" ? "arguments" : change;
@@ -251,8 +276,10 @@ class LessonBook {
         const project = hash(meta.project);
         const run = state.run;
         if (!valid(run) || !valid(meta.projectJournalId) || !Object.hasOwn(rules, r.kind)) continue;
-        if (events.some(e => e.project === project && e.run === run && e.kind === r.kind && e.runner === r.runner)) continue;
-        events.push({ project, run, task: meta.projectJournalId, kind: r.kind, action: verified ? r.action : "unresolved", runner: r.runner, vote: verified ? 1 : -1, time: this.now() });
+        const fingerprint=r.kind==="signature"?r.fingerprint:undefined;
+        if (r.kind==="signature" && !valid(fingerprint)) continue;
+        if (events.some(e => e.project === project && e.run === run && e.kind === r.kind && e.runner === r.runner && e.fingerprint===fingerprint)) continue;
+        events.push({ project, run, task: meta.projectJournalId, kind: r.kind, fingerprint, action: verified && Object.hasOwn(fixes,r.action) ? r.action : "unresolved", runner: r.runner, vote: verified ? 1 : -1, time: this.now() });
       }
       return before !== events.length;
     });
@@ -264,7 +291,7 @@ class LessonBook {
     const issue = state.issue;
     const runner = issue?.runner || runType(query);
     const project = hash(meta.project);
-    const pin = hash(meta.project) + ":" + Math.floor(this.now()/day) + ":" + state.run + ":" + (issue ? issue.index + issue.kind : "initial");
+    const pin = hash(meta.project) + ":" + Math.floor(this.now()/day) + ":" + state.run + ":" + (issue ? issue.index + issue.kind+(issue.fingerprint||"") : "initial");
     if (this.pins.has(pin)) return this.pins.get(pin);
     let events;
     try { events = this.read(); } catch { this.log("LESSONS read skipped"); return ""; }
@@ -274,6 +301,7 @@ class LessonBook {
       const scores = new Map();
       const actions = new Map();
       for (const e of events) {
+        if (kind==="signature" && (e.project!==project || !valid(issue?.fingerprint) || e.fingerprint!==issue.fingerprint)) continue;
         if (e.kind !== kind || e.runner !== "other" && e.runner !== runner && (runner !== "other" || e.project !== project)) continue;
         const score = e.vote * (e.vote < 0 ? 2 : 1) * Math.pow(0.5, (this.now() - e.time) / (30 * day));
         if (e.vote > 0 && Object.hasOwn(fixes,e.action)) actions.set(e.project, e.action);

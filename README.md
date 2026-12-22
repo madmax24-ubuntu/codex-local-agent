@@ -8,7 +8,7 @@
 
 ## Windows x64 · One-click setup
 
-**[Download Install-Windows.cmd](https://github.com/madmax24-ubuntu/codex-local-agent/releases/download/v2.2.1/Install-Windows.cmd)** · [Portable ZIP](https://github.com/madmax24-ubuntu/codex-local-agent/releases/download/v2.2.1/codex-local-agent-v2.2.1.zip)
+**[Download Install-Windows.cmd](https://github.com/madmax24-ubuntu/codex-local-agent/releases/download/v3.0.0/Install-Windows.cmd)** · [Portable ZIP](https://github.com/madmax24-ubuntu/codex-local-agent/releases/download/v3.0.0/codex-local-agent-v3.0.0.zip)
 
 Start your llama.cpp server and double-click the downloaded installer. It checks the archive's SHA-256, installs under `%LOCALAPPDATA%\CodexLocalAgent`, opens VS Code and adds a desktop shortcut. The default server is `http://127.0.0.1:8080`. If it is unavailable, enter the URL of your trusted server. Choose a model if prompted. Open your project folder in the new window and select Codex.
 
@@ -17,6 +17,24 @@ The first launch needs internet access and about 5 GB of free space. It download
 The launcher creates a separate `portable/codex-home` with `config.toml`, model catalog, editable `AGENTS.md`, workspace sandbox, questions, one subagent and compaction at 97% of usable context. The server supplies the context size and vision support when available. Model aliases can hide capabilities. Set `CLA_PROFILE=qwen` or `generic`, `CLA_VISION=1`, `CLA_LANGUAGE=Russian` or `CLA_CONTEXT` in tokens per slot before setup if needed. Supply a required server key through `LLAMA_API_KEY` at each launch. Use only a trusted endpoint.
 
 For a custom location extract the **Portable ZIP** into a short writable path outside Temp and run `Start-Windows.cmd`. Reuse it to launch without overwriting your profile. Run `Start-Windows.cmd --check` to validate the installation without opening the editor. To switch servers, close this editor and run `Start-Windows.cmd --configure` from its folder. It backs up generated files before rebuilding them and keeps your instructions. The manual setup below remains available.
+
+## What's new in 3.0
+
+- **Long tasks.** The agent distinguishes follow-ups, corrections and task changes. After compaction it restores open requirements, verification results and the next step. For example, “also add export” keeps the original task active. Say explicitly when you want to switch tasks.
+- **Verification.** The agent reconciles reviewer findings with the requirement ledger. Failed checks or weak evidence can reopen an item. Portable enables the bundled `task_plan` MCP server for multi-step work.
+- **Repeated errors.** The agent detects unproductive attempts, suggests changing tactics and matches local skills to the current problem. Reusable fixes require successful verification. Online skill discovery stays off by default.
+- **Prompt caching.** The agent prefers appending guidance to preserve the shared prefix. Compaction, slot changes and cache eviction can still cause the server to process earlier tokens again.
+
+### Choosing a subagent limit
+
+Keep the default (1) on single-slot servers. With spare slots you can allow up to four subagents for independent investigations and reviews. The server determines actual parallelism. To change the limit, close Portable and run these commands in cmd from the extracted folder.
+
+```bat
+set "CLA_AGENT_LIMIT=2"
+Start-Windows.cmd --configure
+```
+
+For manual installs, add `--agent-limit 2 --task-plan --user-input` to your `python install.py` command. Try “Reproduce the import failure, fix it and add a regression test. Ask a subagent to independently check for missed cases.” Compare the final report with the test output and review findings.
 
 ## What the agent brings to a coding session
 
@@ -68,6 +86,8 @@ Local skill discovery works without network access. Set `CODEX_REMOTE_SKILL_LOOK
 
 | Tested configuration | Context window |
 | --- | ---: |
+| **Muse Glimmer 1.5 30B** · UD-IQ3_M | 131,072 tokens |
+| **Swift Qwen4 35B A3B** · NVFP4 on Basalt | 262,144 tokens |
 | **Qwen4-35B-Swift-GSQ** on Strata | **262K** (262,144 tokens) |
 | **Inkling-2 Mini Swift GSQ** | **120K** |
 | **Qwen 3.8-27B** · `Q3_K - Large` on llama.cpp | 120,064 tokens |

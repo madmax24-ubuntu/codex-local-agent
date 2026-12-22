@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { observeSkills, skillGap, skillRequirement, skillInstructions } = require("./skill_workflow");
+const {evidenceGap}=require("./adaptive_agent");
 const hash = text => crypto.createHash("sha256").update(text).digest("hex").slice(0,32);
 const one = text => text.replace(/\s+/g," ").trim();
 const clip = (value,width) => {
@@ -39,11 +40,23 @@ function numberedSections(text) {
   const starts=[];
   let offset=0;
   const lines=text.split("\n");
+  const numbers=[];
   for (let i=0;i<lines.length;i++) {
     const line=lines[i];
+    const number=/^(\d{1,3})[.)]\s+\S/.exec(markdownLine(line));
+    if (number && !/^\s{4}/.test(line)) numbers.push({start:offset,index:i,value:Number(number[1])});
     if (line.length<=160 && !/^\s{4}/.test(line) && /^\d{1,3}[.)]\s+\S/.test(markdownLine(line)) &&
         !/^\d{1,3}[.)]\s+\S/.test(markdownLine(lines[i+1]||""))) starts.push(offset);
     offset+=line.length+1;
+  }
+  if (numbers.length>=2 && numbers.every((n,i)=>n.value===i+1) &&
+      numbers.some((n,i)=>i && n.index===numbers[i-1].index+1)) {
+    const parts=numbers.map((n,i)=>text.slice(n.start,numbers[i+1]?.start).trim());
+    if (!parts.some(part=>/\n|[;.!?]\s+\S/u.test(part.replace(/^\d{1,3}[.)]\s+/,"")))) return;
+    const intro=text.slice(0,numbers[0].start).trim();
+    if (intro && (intro.length>220 || intro.includes("\n") || /^(?:сохрани|не |без |do not|keep |preserve |no )/iu.test(intro))) return [intro,...parts];
+    if (intro) parts[0]=intro+"\n"+parts[0];
+    return parts;
   }
   if (starts.length<2) return;
   const sections=starts.map((start,i)=>text.slice(start,starts[i+1]).trim());
@@ -328,7 +341,26 @@ function functionalCheck(name,a,out,bad) {
   if (bad || !out.trim() || /^(?:error:|tool call failed|process running with session|unsupported call:)/im.test(out)) return false;
   if (runtimeTool.test(name) || /^(?:take_screenshot|view_image|inspect_asset)$/.test(name)) return true;
   if (!/^(?:exec_command|shell_command|write_stdin)$/.test(name) || !/^(?:Process exited with code|Exit code:)\s*0\s*$/im.test(out)) return false;
-  const cmd=String(a.cmd||a.command||"").trim();
+  const cmd=String(a.cmd||a.command||"").trim().replace(/^\$env:\w+\s*=\s*(?:'[^'\r\n]*'|"[^"\r\n]*")\s*;\s*/i,"");
+  if (/^(?:py|python3?)(?:\.exe)?\s+(?:-[\w.]+\s+)*-m\s+unittest\b/i.test(cmd)) {
+    const runs=[...out.matchAll(/^Ran (\d+) tests? in [\d.]+s\s+OK(?: \(skipped=(\d+)\))?[ \t]*\r?$/gm)];
+    if (!runs.length || runs.some(m=>Number(m[1])<=Number(m[2]||0)) || /^(?:FAIL(?:ED)?|ERROR)\b/m.test(out)) return false;
+    if (!/[;|&>]/.test(cmd)) return runs.length===1;
+    const steps=cmd.split(/\s*;\s*/);
+    return steps.length===runs.length*2 && runs.every((_,i)=>{
+      const marker=/^(?:echo|Write-Host|Write-Output)\s+("?)((?:[a-z]{1,22}_)?EXIT(?:_?CODE)?|RUN\d+)=\$LASTEXITCODE\1$/i.exec(steps[i*2+1]);
+      return marker && /^(?:py|python3?)(?:\.exe)?\s+-m\s+unittest\b[\w .\\/-]*(?:2>&1\s*\|\s*Select-Object\s+-Last\s+\d+)?$/i.test(steps[i*2]) &&
+        out.split(/\r?\n/).filter(line=>line.startsWith(marker[2]+"=")).join()===marker[2]+"=0";
+    });
+  }
+  const summary=/^(?:итог|total|passed|результат)\s*:\s*(\d+)\s*\/\s*(\d+)\s*$/imu.exec(out);
+  if (/^(?:node|py|python3?)\s+[\w./\\-]*(?:check|test|verify|smoke)[\w.-]*\.(?:[cm]?js|py)(?:\s|$)/i.test(cmd) &&
+      (summary || /^(?:[\w./\\-]+:\d+:)?passed:\s*\d+,\s*failed:/im.test(out))) {
+    if (/^(?:FAIL[: ]|EXIT=[^0]|(?:[\w./\\-]+:\d+:)?passed:\s*0\b|.*failed:\s*[1-9])/im.test(out)) return false;
+    if (/[;|&>]/.test(cmd) && (!/^EXIT=0\s*$/im.test(out) || !/\$LASTEXITCODE/i.test(cmd))) return false;
+    if (summary) return Number(summary[1])>0 && summary[1]===summary[2];
+    return /^(?:[\w./\\-]+:\d+:)?passed:\s*[1-9]\d*,\s*failed:\s*0\s*$/im.test(out);
+  }
   return testCommand.test(cmd) && /(?:\bassert\b|--test|\btest\b|\bverify\b|\bpytest\b|[._/-](?:spec|test)\.)/i.test(cmd) ||
     /^(?:[✔✓]|ok \d+ |ℹ pass [1-9]|\d+ passed\b|tests passed\b)/im.test(out);
 }
@@ -336,6 +368,8 @@ function functionalCheck(name,a,out,bad) {
 function recordAction(s,name,call,a,out) {
   let label="";
   if (name==="update_plan" && Array.isArray(a?.plan)) {
+    if (a.plan.length && !/invalid|rejected|provide 1-64|isError":true/i.test(out))
+      s.planAction=call.namespace==="mcp__task_plan" || call.name==="mcp__task_plan__update_plan"?"task_plan.update_plan":"update_plan";
     const active=a.plan.find(step=>step?.status==="in_progress");
     const tokens=String(active?.step||"").match(/[a-z_]\w{2,39}/gi)||[];
     const refs=[...new Set(tokens.filter(t=>s.items.some(r=>r.body.includes(t))))].slice(0,5);
@@ -355,6 +389,10 @@ function recordAction(s,name,call,a,out) {
     if (name==="spawn_agent" && !args(out)?.agent_id) return;
     if (name==="wait_agent" && !Object.values(args(out)?.status||{}).some(v=>v?.completed)) return;
     if (name==="close_agent" && !args(out)?.previous_status?.completed) return;
+    if (name==="close_agent" || name==="spawn_agent" || name==="wait_agent") {
+      const counts=s.helperActions??={};
+      counts[name]=(counts[name]||0)+1;
+    }
     label=name;
   }
   if (!label && runtimeTool.test(name) && out.trim() && !/^(?:Error:|tool call failed|process running with session)/im.test(out)) label="runtime check "+name;
@@ -401,7 +439,14 @@ function documentRows({docs,extra,text},offset=0) {
 }
 
 function rows(text,offset=0) {
-  return extract(text).map((body,i)=>({id:"R"+(offset+i+1),body,status:"open"}));
+  const parts=extract(text);
+  if (parts.length>1 && !/^\s*(?:[-*#]|\d+[.)])/m.test(text) &&
+      /^(?:(?:в проекте|сейчас|у меня|currently|in this project)\s+)?(?:[\d]+|один|два|несколько|one|two|some)\s+(?:тест(?:а|ов|ы)?\s+(?:падает|падают|не проходит|не проходят)|tests?\s+(?:fails?|(?:is|are) failing))[.!]?$/iu.test(parts[0]) &&
+      /^(?:исправь|почини|разберись|устрани|fix\b|debug\b|investigate\b)/iu.test(parts[1]))
+    parts.splice(0,2,parts[0]+" "+parts[1]);
+  const control=/^(?:продолжай|продолжи|возобнови работу|continue|resume)(?: с места остановки| с того места, где остановил(?:ся|ась)| from where you left off)?[.!]?$/iu;
+  return parts.filter(body=>!control.test(body.trim()) || !offset && parts.length===1)
+    .map((body,i)=>({id:"R"+(offset+i+1),body,status:"open"}));
 }
 
 function reviewerGone(output) {
@@ -489,7 +534,11 @@ class TaskLedger {
       const cancel = /^(?:отмени|исключи|убери из задания|cancel|drop|exclude)\s+(?:пункт\s+)?(R\d+)[.!]?$/i.exec(markdownIntent(update));
       const item=cancel && s.items.find(r=>r.id===cancel[1].toUpperCase());
       if (item) item.status="cancelled";
-      else s.items.push(...rows(update,s.items.length));
+      else {
+        const added=rows(update,s.items.length);
+        if (!added.length) {this.dirty=true;continue;}
+        s.items.push(...added);
+      }
       this.change();
     }
     this.save();
@@ -545,7 +594,7 @@ class TaskLedger {
     const s=this.state;
     if (!text || !independent && (!s.check || s.reviewRequired || s.incompleteReview && s.check===s.reviewCheck)) return;
     const rejected=new Set(),seen=new Set(),duplicates=new Set(),proofs=new Map();
-    const {compare,probe}=demands(s);
+    const {compare,probe,skip}=demands(s);
     const requested=this.pending().map(r=>r.id);
     const provisional=independent && /^(?:Прокси не подтвердил завершение работы\.|Работа не завершена\. Непроверенных пунктов)/u.test(text.trimStart());
     if (independent) s.provisionalReview=provisional;
@@ -567,6 +616,11 @@ class TaskLedger {
       const normalized=proof.toLowerCase().replace(/\br\d+\b/g,"").trim();
       const prior=proofs.get(normalized);
       let issue=pass && (skillGap(s.skills,item,proof) || (probe.includes(item.id) && item.probe===false ? "Active source check failed. Repair it and rerun the consumer" : evidenceProblem(proof,compare.includes(item.id),item,independent)));
+      if (!independent && pass && !prior && item.status==="verified" && item.evidence && item.probe!==false &&
+          issue==="Name the actual artifact or test and observed result" &&
+          !/(?:fail|error|missing|broken|unverified|не\s|ошиб|сбой|провал|отсутств)/iu.test(proof)) continue;
+      if (pass && !issue && !skip && (s.outcomes || compare.includes(item.id)))
+        issue=evidenceGap(item.body,proof);
       if (pass && prior) {
         prior.status="open";
         prior.evidence=issue="Identical evidence for different requirements. Verify each separately.";
@@ -634,13 +688,20 @@ class TaskLedger {
         s.check=key;
       }
       const native=(!call.namespace || /^multi_agent_v\d+$/.test(call.namespace)) && /^(?:multi_agent_v\d+__)?(?:spawn_agent|wait|wait_agent|close_agent|send_input)$/i.test(call.name);
+      if (native && name==="spawn_agent" && /^[\w-]{1,100}$/.test(data?.agent_id||"")) {
+        s.delegated=true;
+        const ids=s.helperIds??=[];
+        if (ids.length<4 && !ids.includes(data.agent_id)) ids.push(data.agent_id);
+      }
       if (native && name==="spawn_agent" && String(item.call_id).startsWith("call_ledger_")) {
         delete s.releasedReviewer;
+        s.probeActive=item.call_id.startsWith("call_ledger_probe_");
+        if (s.probeActive) s.probeUsed=true;
         s.rechecked=s.reviewRevision===s.revision;
         s.reviewRevision=s.revision;
         s.reviewCheck=s.check;
         s.attempts=0;
-        s.rounds++;
+        if (!s.probeActive) s.rounds++;
         s.lastActiveWait=s.waits=0;
         s.reviewActivity=Date.now();
         s.waitErrors=0;
@@ -650,7 +711,10 @@ class TaskLedger {
           s.reviewer=data.agent_id;
           s.reviewFailed=s.incompleteReview=false;
         }
-        else s.reviewFailed=true;
+        else {
+          s.probeActive=false;
+          s.reviewFailed=true;
+        }
       } else if (native && name==="send_input" && !bad && data?.submission_id && !s.reviewer &&
           s.releasedReviewer && (a.target??a.id??a.agent_id)===s.releasedReviewer &&
           s.reviewRevision===s.revision && reviewFollowup(a.message)) {
@@ -674,13 +738,21 @@ class TaskLedger {
         const completed=typeof status?.completed==="string";
         if (completed) s.reviewEnded=true;
         if (!s.reviewReturned && completed && status.completed.trim() && s.reviewRevision===s.revision) {
-          this.assess(status.completed,true);
+          if (!s.probeActive) this.assess(status.completed,true);
           s.reviewReturned=true;
           s.reviewInterruptions=0;
         }
         if (name==="close_agent") {
           if (status==null && !reviewerGone(out)) {
             s.closeFailed=true;
+            continue;
+          }
+          if (s.probeActive) {
+            s.probeFinished=item.call_id;
+            delete s.reviewer;
+            delete s.reviewRevision;
+            delete s.reviewCheck;
+            s.reviewEnded=s.closeFailed=s.reviewReturned=s.probeActive=false;
             continue;
           }
           s.reviewCloseCall=item.call_id;
@@ -777,7 +849,7 @@ class TaskLedger {
   }
 
   directive() {
-    return "Original scope. Reorder work freely. Plan updates never remove requirements. Only the user may cancel them. Include every subitem under each ID. Continue the first actionable gap, do not stop after one batch. Report a precise blocker only if no permitted step remains.\n"+this.outline();
+    return "Original scope. Reorder work freely. Plan updates never remove requirements. Only the user may cancel them. Include every subitem under each ID. Treat reported symptoms as hypotheses. If a baseline differs, cite the observed result and fix the cause. Preserve explicit targets. Continue the first actionable gap, do not stop after one batch. Report a precise blocker only if no permitted step remains.\n"+this.outline();
   }
 
   audit(hints=[]) {
@@ -785,11 +857,15 @@ class TaskLedger {
     if (observed) hints=["Check these observations against the requested behavior: "+observed+". Process exit alone does not establish feature success. A different state is not a retest. False may be expected. Verify only relevant discrepancies and report measurement limitations.",...hints];
     if (this.state.skills) hints=[skillInstructions(this.state.skills),...hints];
     if (this.state.progressFiles?.length || this.pending().some(r=>r.status==="open" && r.evidence))
-      hints=["Compare edited progress records with the current evidence for every subitem. Flag real contradictions under the relevant ID. A shorter record is not proof of completion. Accept equivalent wording. Do not require a separate log or literal IDs. Prefer newer specific observations to stale claims.",...hints,this.coverage()];
+      hints=[this.coverage(),"Compare edited progress records with the current evidence for every subitem. Flag real contradictions under the relevant ID. A shorter record is not proof of completion. Accept equivalent wording. Do not require a separate log or literal IDs. Prefer newer specific observations to stale claims.",...hints];
+    if (this.state.items.some(r=>/(?:падает|падают|не проходит|tests? (?:fails?|(?:is|are) failing))/iu.test(r.body)))
+      hints=[...hints,"Distinguish reported symptoms from explicit targets. Verify the actual baseline and explain discrepancies."];
     const ids=this.pending().map(r=>r.id).join(", ");
     const concerns=hints.length?"\nUnresolved observations to investigate, not automatic failures: "+hints.join(" ").slice(0,1200):"";
     const actions=this.state.actions || [];
     const trace=actions.length>14?[...actions.slice(0,7),"...",...actions.slice(-7)]:actions;
+    const processFacts=[...Object.entries(this.state.helperActions||{}).map(([k,v])=>k+"="+v),this.state.planAction&&this.state.planAction+" accepted (plan only, not proof of implementation)"].filter(Boolean);
+    if (processFacts.length) trace.unshift("Confirmed parent tool operations across the task: "+processFacts.join(", ")+".");
     const verified=this.state.items.filter(r=>r.probe).map(r=>r.id).join(", ");
     const original=this.state.original;
     const brief=this.brief();

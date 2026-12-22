@@ -9,7 +9,9 @@ const publicPublishers = new Set([
   "grafana/skills"
 ]);
 
-const offline=text=>/(?:не ищи скилл|без интернета|без сети|без поиска|не скачивай|не загружай из сети|не (?:используй|выходи в) (?:сеть|интернет)|только локально|(?:do not|don't) (?:search|browse|download|use (?:the )?(?:internet|network))|no (?:web search|internet|network|downloads)|offline only|local only)/iu.test(text);
+const exclusion=target=>new RegExp(/(?:^|[^\p{L}\d_])(?:без|no|without)\s+(?:[\p{L}\d_-]+(?: [\p{L}\d_-]+){0,2}(?:,\s*(?:(?:и|and|or)\s+)?|\s+(?:и|and|or)\s+)){0,6}/.source+"(?:"+target.source+")"+/(?![\p{L}\d_-])/.source,"iu");
+const excludedNetwork=exclusion(/(?:доступа к )?(?:внешней )?(?:сети|интернет[ау])|(?:external )?(?:internet|network)/);
+const offline=text=>/(?:не ищи скилл|без поиска|не скачивай|не загружай из сети|не (?:используй|выходи в) (?:внешнюю )?(?:сеть|интернет)|только локально|(?:do not|don't) (?:search|browse|download|use (?:the )?(?:external )?(?:internet|network))|no (?:web search|downloads)|offline only|local only)/iu.test(text) || excludedNetwork.test(text);
 
 function skillRoutes(task) {
   const text = String(task || "");
@@ -114,7 +116,7 @@ async function discoverSkill(route,deadline) {
   return result;
 }
 
-module.exports = { skillRoute, skillRoutes, offline, registryCandidates, discoverSkill, readPublishedSkill };
+module.exports = { skillRoute, skillRoutes, offline, exclusion, registryCandidates, discoverSkill, readPublishedSkill };
 
 if (require.main===module) {
   const [op,...terms]=process.argv.slice(2);
