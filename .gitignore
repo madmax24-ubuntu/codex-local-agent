@@ -9,3 +9,5 @@ generated/
 *.pid
 upstream.local.json
 /portable/
+visual-memory/
+mcp-tool-cache.json.*

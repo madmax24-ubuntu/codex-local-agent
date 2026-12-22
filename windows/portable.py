@@ -58,7 +58,7 @@ def package(name):
     tmp = target.with_suffix(".part")
     for attempt in range(3):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "CodexLocalAgentSetup/3.0.0"})
+            req = urllib.request.Request(url, headers={"User-Agent": "CodexLocalAgentSetup/3.1.0"})
             with urllib.request.urlopen(req, timeout=150) as response, tmp.open("wb") as stream:
                 if not response.url.startswith("https://"):
                     raise ValueError("Insecure download redirect")

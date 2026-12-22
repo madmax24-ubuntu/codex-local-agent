@@ -1,6 +1,7 @@
 "use strict";
 
 const readline = require("node:readline");
+const catalog = require("./tool_catalog");
 const statuses = ["pending", "in_progress", "completed"];
 const tool = {
   name: "update_plan",
@@ -32,7 +33,8 @@ function respond(request) {
     serverInfo: { name: "task-plan", version: "1.0.0" }
   };
   if (method === "ping") return {};
-  if (method === "tools/list") return { tools: [tool] };
+  if (method === "tools/list") return { tools: process.env.CODEX_MCP_CATALOG === "full" ? [tool] : [tool, catalog.help] };
+  if (method === "tools/call" && params?.name === catalog.help.name && process.env.CODEX_MCP_CATALOG !== "full") return catalog.lookup(params.arguments?.name);
   if (method !== "tools/call" || params?.name !== tool.name) return null;
   const plan = params.arguments?.plan;
   if (!Array.isArray(plan) || !plan.length || plan.length > 64 ||

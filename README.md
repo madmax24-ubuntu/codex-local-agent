@@ -8,7 +8,7 @@
 
 ## Windows x64 · One-click setup
 
-**[Download Install-Windows.cmd](https://github.com/madmax24-ubuntu/codex-local-agent/releases/download/v3.0.0/Install-Windows.cmd)** · [Portable ZIP](https://github.com/madmax24-ubuntu/codex-local-agent/releases/download/v3.0.0/codex-local-agent-v3.0.0.zip)
+**[Download Install-Windows.cmd](https://github.com/madmax24-ubuntu/codex-local-agent/releases/download/v3.1.0/Install-Windows.cmd)** · [Portable ZIP](https://github.com/madmax24-ubuntu/codex-local-agent/releases/download/v3.1.0/codex-local-agent-v3.1.0.zip)
 
 Start your llama.cpp server and double-click the downloaded installer. It checks the archive's SHA-256, installs under `%LOCALAPPDATA%\CodexLocalAgent`, opens VS Code and adds a desktop shortcut. The default server is `http://127.0.0.1:8080`. If it is unavailable, enter the URL of your trusted server. Choose a model if prompted. Open your project folder in the new window and select Codex.
 
@@ -19,6 +19,15 @@ The launcher creates a separate `portable/codex-home` with `config.toml`, model 
 For a custom location extract the **Portable ZIP** into a short writable path outside Temp and run `Start-Windows.cmd`. Reuse it to launch without overwriting your profile. Run `Start-Windows.cmd --check` to validate the installation without opening the editor. To switch servers, close this editor and run `Start-Windows.cmd --configure` from its folder. It backs up generated files before rebuilding them and keeps your instructions. The manual setup below remains available.
 
 Portable refreshes the model label from llama.cpp on launch, keeping the model ID and session history intact. Set `CLA_DISPLAY_NAME` to pin a label or use `--display-name` with install.py. Run `Start-Windows.cmd --configure` to reset a pinned label after clearing the variable or to change the model ID or context.
+
+## What's new in 3.1
+
+- **Compact MCP tools.** In a test with 13 namespaces and 161 tools, the serialized catalog shrank from 152,983 to 12,649 characters (92% smaller). This measures the catalog alone. Token savings depend on your tools and model. The model sees a directory, requests a full schema through `tool_help` and uses `call_mcp` to invoke a tool. Codex receives the original tool name and arguments. Portable includes the helper. For manual installs use `--task-plan`. Set `CODEX_MCP_CATALOG=brief` to keep individual tools or `full` for the original schemas.
+- **Linked project memory.** The agent connects past work through shared files. Verified fixes can inform future tasks. Unverified records provide file paths only. Explore linked Markdown notes in `memory/vault/` with any editor. Run `node proxy.js --memory-index` in the installed home to rebuild the index. Set `CODEX_MEMORY_VAULT=0` to stop Markdown exports or `CODEX_MEMORY_GRAPH=0` to use the previous lookup.
+- **Visual memory.** On cold resume, eligible historical tool screenshots become short, session-specific references. The capture context is a search hint. The agent can reopen an original with `view_image` to read text or check details. Current-state checks still need a fresh capture. Direct user attachments stay intact. Originals and indexes persist under `visual-memory/` in the agent home. Keep this directory private. Reopening requires a vision-capable backend and file access.
+- **Strata compatibility.** Restores tool call and result pairing when progress messages appear between them.
+
+The one-click installer creates a separate build directory. Keep your previous profile if you need its chats. Back up the agent home before upgrading an existing installation. Never publish your local memory, screenshots, tool caches or configuration.
 
 ## What's new in 3.0
 

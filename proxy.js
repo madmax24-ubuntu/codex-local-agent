@@ -33,6 +33,9 @@ const crypto = require("crypto");
 const os = require("os");
 const { createSkillCatalog, findSkillHint } = require("./local_skill_catalog");
 const { ProjectJournal, projectKey } = require("./project_journal");
+const toolCatalog = require("./tool_catalog");
+const dispatch = require("./mcp_dispatch");
+const knowledge = require("./memory_graph");
 const { LessonBook, inspect: inspectLessons, hash: lessonHash, checkKey, suiteCommand, probeOnly, emptySuite, toolStatus, passedExit, unavailable, diagnostic } = require("./technical_lessons");
 const { skillRoute, registryCandidates, offline, exclusion } = require("./skill_registry");
 const excludedAgents=exclusion(/суб[- ]?агент(?:а|ов)?|sub[- ]?agents?|помощников|делегирования|helpers|delegation/);
@@ -45,7 +48,7 @@ const team=new Team((()=>{
   catch {return 1;}
 })());
 
-const VERSION = "3.0.0";
+const VERSION = "3.1.0";
 const SELFTEST_MODE = process.argv.includes("--selftest");
 
 const HOST = process.env.CODEX_PROXY_HOST || "127.0.0.1";
@@ -534,7 +537,15 @@ class MemoryStore {
     }
   }
 
+  syncGraph(project) {
+    if(!project || SELFTEST_MODE || process.env.CODEX_MEMORY_GRAPH==="0" || process.env.CODEX_MEMORY_VAULT==="0")return;
+    const file=path.join(this.dir,"feedback",projectKey(project)+".json");
+    const blocked=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,"utf8")).rejected:[];
+    if(Array.isArray(blocked))this.related("",project,0,blocked,true);
+  }
+
   forget(id) {
+    const project=this.all(2000).find(item=>item.id===id)?.project;
     let changed = false;
     if (this.db) changed = Number(this.db.prepare("DELETE FROM memories WHERE id = ?").run(id).changes || 0) > 0;
     else {
@@ -543,11 +554,37 @@ class MemoryStore {
       changed = this.items.length !== before;
       if (changed) this.persistJson();
     }
-    if (changed) this.exportJson();
+    if (changed) {
+      this.exportJson();
+      this.syncGraph(project);
+    }
     return changed;
   }
 
+  related(query, project, limit, rejected, syncOnly=false) {
+    project=memoryProject(project);
+    if(project==="global")return [];
+    const rows=knowledge.records(this.all(2000),project,rejected,reusableMemory,memoryProject);
+    const links=knowledge.graph(rows);
+    if(!SELFTEST_MODE && process.env.CODEX_MEMORY_VAULT!=="0"){
+      try{knowledge.vault(this.dir,project,rows,links,memorySanitize)}catch(e){diag("VAULT skipped "+e.code)}
+    }
+    if(syncOnly)return [];
+    const hits=knowledge.rank(rows,query,links.edges);
+    const ordered=rows.filter(r=>hits.has(r.id)).sort((a,b)=>hits.get(b.id)-hits.get(a.id));
+    const picked=ordered.filter(r=>r.ok).slice(0,limit);
+    const chosen=picked.map(r=>({...r.item,files:r.files,linked:hits.get(r.id)===.25}));
+    const skip=new Set(picked.flatMap(r=>r.files));
+    const paths=knowledge.pathsFor(ordered.filter(r=>!r.ok),query,skip);
+    if(paths.length && chosen.length<limit)chosen.push({navigation:true,files:paths});
+    this.markUsed(picked.map(r=>r.id));
+    return chosen;
+  }
+
   search(query, project, limit = MEMORY_MAX_ITEMS, rejected = []) {
+    if(process.env.CODEX_MEMORY_GRAPH!=="0"){
+      try{return this.related(query,project,limit,rejected)}catch(e){diag("GRAPH fallback "+e.name)}
+    }
     const queryTokens = new Set(memoryTokens(query));
     const normalizedProject = memoryProject(project);
     if (!queryTokens.size) return [];
@@ -1257,6 +1294,10 @@ function isSyntheticMcpCacheEntry(tool) {
 }
 
 function restoreMcpToolCache() {
+  try{
+    const rows=JSON.parse(fs.readFileSync(catalogScopeFile,"utf8"));
+    for(const [key,value] of rows.slice(-128))if(typeof value==="string" && /^[a-f0-9]{64}$/.test(key))catalogScopes.set(key,value);
+  }catch{}
   try {
     const cached = JSON.parse(fs.readFileSync(MCP_TOOL_CACHE_FILE, "utf8"));
     if (Array.isArray(cached)) {
@@ -1273,27 +1314,64 @@ function restoreMcpToolCache() {
   } catch { }
 }
 
+let lastCatalogData;
+const catalogScopes=new Map();
+const catalogScopeFile=MCP_TOOL_CACHE_FILE+".scopes.json";
+function catalogScope(body){
+  const thread=body.client_metadata?.thread_id || body.metadata?.thread_id || body.conversation?.id || body.metadata?.conversation_id;
+  if(!thread)return "";
+  return crypto.createHash("sha256").update(JSON.stringify([thread,memoryProjectFromBody(body)])).digest("hex");
+}
+function catalogDigest(tool){
+  return crypto.createHash("sha256").update(JSON.stringify(tool)).digest("hex");
+}
+function rememberCatalogScope(body,current){
+  const key=catalogScope(body);
+  if(!key)return;
+  const ids=current.map(catalogDigest).sort().join(",");
+  if(catalogScopes.get(key)===ids)return;
+  catalogScopes.delete(key);
+  catalogScopes.set(key,ids);
+  if(catalogScopes.size>128)catalogScopes.delete(catalogScopes.keys().next().value);
+  if(SELFTEST_MODE)return;
+  const temp=catalogScopeFile+"."+process.pid+".tmp";
+  try{
+    fs.writeFileSync(temp,JSON.stringify([...catalogScopes]),{mode:0o600});
+    fs.renameSync(temp,catalogScopeFile);
+  }catch{diag("MCP_SCOPE cache unavailable")}
+}
 function cacheMcpToolNamespaces(body) {
   if (!Array.isArray(body?.tools)) return;
   const current = body.tools.filter(tool => tool?.type === "namespace" && tool.name?.startsWith("mcp__") && !isSyntheticMcpCacheEntry(tool));
   if (!current.length) return;
+  rememberCatalogScope(body,current);
   const byName = new Map(CACHED_MCP_NAMESPACES.map(tool => [normalizeMcpServerName(tool.name), tool]));
   for (const tool of current) {
     const key = normalizeMcpServerName(tool.name);
-    const old = byName.get(key);
-    if (!old || (tool.tools?.length || 0) >= (old.tools?.length || 0)) byName.set(key, clone(tool));
+    byName.set(key, clone(tool));
   }
   CACHED_MCP_NAMESPACES = [...byName.values()];
   if (!process.argv.includes("--selftest")) {
-    try { fs.writeFileSync(MCP_TOOL_CACHE_FILE, JSON.stringify(CACHED_MCP_NAMESPACES)); } catch { }
+    try {
+      const data=JSON.stringify(CACHED_MCP_NAMESPACES);
+      if(data!==lastCatalogData){
+        const tmp=MCP_TOOL_CACHE_FILE+"."+process.pid+".tmp";
+        fs.writeFileSync(tmp,data,{mode:0o600});
+        fs.renameSync(tmp,MCP_TOOL_CACHE_FILE);
+        lastCatalogData=data;
+      }
+    } catch { diag("MCP_CACHE write failed"); }
   }
 }
 
 function restoreMcpToolNamespaces(body) {
   if (!Array.isArray(body?.tools) || !CACHED_MCP_NAMESPACES.length) return;
-  const attached = new Set(body.tools.filter(tool => tool?.type === "namespace").map(tool => normalizeMcpServerName(tool.name)));
-  if (!body.input?.some?.(isCompactionSummaryItem)) return;
-  for (const tool of CACHED_MCP_NAMESPACES) if (!attached.has(normalizeMcpServerName(tool.name))) body.tools.push(clone(tool));
+  const attached = body.tools.some(tool => tool?.type === "namespace" && tool.name?.startsWith("mcp__"));
+  if (attached || !body.input?.some?.(isCompactionSummaryItem)) return;
+  const allow=catalogScopes.get(catalogScope(body));
+  if(!allow)return;
+  const permitted=new Set(allow.split(","));
+  for (const tool of CACHED_MCP_NAMESPACES) if (permitted.has(catalogDigest(tool))) body.tools.push(clone(tool));
 }
 
 function localPathFromResourceUri(uri) {
@@ -2099,6 +2177,7 @@ function extractApplyPatchFromShellArgs(args) {
 }
 
 const toolFrameKeys = new WeakMap();
+const visualArchive = require("./visual_memory")(path.join(process.env.CODEX_HOME || __dirname,"visual-memory"),diag);
 const retiredToolFrames = new Set();
 async function probeVisionBackend(model, closed) {
   try {
@@ -3790,8 +3869,27 @@ function ensureGlobalAgentsInstructions(body, defaults = getGlobalAgentsInstruct
   return true;
 }
 
-function pruneOrphanProgressMessages(body) {
-  return 0;
+function pairToolHistory(body) {
+  if (!Array.isArray(body.input)) return 0;
+  const calls = new Map(), delayed = new Map(), moved = new Set();
+  let block = 0;
+  for (const [i, item] of body.input.entries()) {
+    if (item?.type === "reasoning") continue;
+    if (item?.type === "function_call" && item.call_id) {
+      calls.set(item.call_id, {index:i, block});
+    } else if (item?.type === "function_call_output" && item.call_id) {
+      const match = calls.get(item.call_id);
+      calls.delete(item.call_id);
+      if (match && match.block !== block) {
+        moved.add(match.index);
+        delayed.set(i, body.input[match.index]);
+      }
+    } else block++;
+  }
+  if (moved.size) {
+    body.input = body.input.flatMap((item,i)=>moved.has(i)?[]:delayed.has(i)?[delayed.get(i),item]:[item]);
+  }
+  return moved.size;
 }
 
 function rewriteHistoryNode(node, maps, repairs = []) {
@@ -4092,12 +4190,12 @@ function prepareRequest(original) {
   }
   if (preCompactionHistory.removed) diag(`POST_COMPACT history_pruned removed_items=${preCompactionHistory.removed}`);
   const postCompactPruning = prunePostCompactionUserHistory(body);
+  if (!SELFTEST_MODE) visualArchive.prepare(body,requestCacheKey(original),isCompaction,messageContentText,isCompactionSummaryItem);
   bridgeVisionToolOutputs(body, isCompaction);
   retireHistoricalFrames(body);
   const postCompactToolPruning = isCompaction
     ? prunePostCompactionToolOutputs(body)
     : { truncated: 0, beforeChars: 0, afterChars: 0, deferred: true };
-  pruneOrphanProgressMessages(body);
   rewriteTools(body, maps);
   const historyLength=body.input?.length;
   if (!isCompaction && Array.isArray(original.input) && Array.isArray(body.tools)) {
@@ -4130,6 +4228,8 @@ function prepareRequest(original) {
   // Autonomy protocol is maintained cleanly in instructions without polluting input history turns.
 
   const historyRepairs = rewriteHistoryNode(body.input, maps);
+  const paired = pairToolHistory(body);
+  if (paired) diag("HISTORY paired_interleaved="+paired);
   if (Array.isArray(body.input)) {
     body.input = body.input.filter(item => {
       if (item?.type !== "reasoning" || (Array.isArray(item.content) && item.content.length)) return true;
@@ -4179,6 +4279,11 @@ function prepareRequest(original) {
 
   const originalTail = original.input?.at?.(-1);
   if (!isCompaction && Array.isArray(body.input)) guideToolFailures(body.input);
+  if (!isCompaction) {
+    const saved=toolCatalog.project(body,maps);
+    const deferred=dispatch.pack(body,maps);
+    if(saved || deferred)diag("MCP_CATALOG saved_chars="+saved+" deferred="+deferred);
+  }
   const silentResumeStart = resumeContinuation && (buttonResume || isUserMessageItem(originalTail) || originalTail?.role === "assistant");
   return { body, maps, instructionNormalization, reasoningNormalization, preCompactionHistory, postCompactPruning, postCompactToolPruning, historyRepairs, repeatGuard, resumeContinuation, silentResumeStart };
 }
@@ -4218,6 +4323,7 @@ function waitArguments(raw,fields=["timeout_ms"]) {
 
 function convertFunctionItem(item, maps) {
   if (!item || item.type !== "function_call" || typeof item.name !== "string") return item;
+  item=dispatch.resolve(item,maps);
   const fields=integerFields(item);
   if (fields) item={...item,arguments:waitArguments(item.arguments,fields)};
 
@@ -5664,6 +5770,7 @@ function projectFeedback(body, learn = false) {
       fs.writeFileSync(temp, JSON.stringify(state), { mode: 0o600 });
       fs.renameSync(temp, file);
     } finally { if (fs.existsSync(temp)) fs.unlinkSync(temp); }
+    if(bad)getMemoryStore()?.syncGraph(project);
     diag("FEEDBACK project=" + key.slice(0,10) + " signal=" + (bad ? "rejected" : "confirmed"));
   } catch { diag("FEEDBACK storage unavailable"); }
   return state;
@@ -6316,12 +6423,16 @@ function memoryInstructionForRequest(body) {
     lines.push("Possible regression. Use earlier cases to locate the first check. Verify the current failure before applying a prior fix.");
   }
   for (const item of found) {
+    if(item.navigation){
+      lines.push("- Historical file paths only, no verified fix. Check current relevance and existence: "+item.files.join(", "));
+      continue;
+    }
     const cleanProblem = memorySanitize(item.problem.replace(/\s+/g, " "), 120);
     let cleanOutcome = memorySanitize(withoutStaleCapabilities(item.outcome).replace(/\|[^\n]+\|/g, "").replace(/#{1,6}\s*/g, "").replace(/\s+/g, " "), 180);
     const filesStr = Array.isArray(item.files) && item.files.length ? ` [${item.files.slice(0, 2).join(", ")}]` : "";
 
 
-    lines.push(`- [${item.id}] Past fix${filesStr}: ${cleanProblem} -> ${cleanOutcome}`);
+    lines.push(`- [${item.id}] ${item.linked?"Related file, verify relevance":"Past fix"}${filesStr}: ${cleanProblem} -> ${cleanOutcome}`);
   }
   return { block: lines.join("\n").slice(0, MEMORY_MAX_CHARS), meta, count: found.length };
 }
@@ -6510,6 +6621,9 @@ function rememberCompletedTask(meta, responseText) {
     confidence: meta.hasCommit && meta.hasTest ? 1 : 0.9
   };
   const saved = getMemoryStore()?.upsert(record) || null;
+  if(saved && process.env.CODEX_MEMORY_GRAPH!=="0"){
+    try{getMemoryStore().syncGraph(meta.project)}catch(e){diag("VAULT refresh skipped "+e.name)}
+  }
   if (saved) diag(`MEMORY saved id=${saved.id} project=${JSON.stringify(saved.project)} evidence=${saved.evidence.length} files=${saved.files.length}`);
   return saved;
 }
@@ -6927,6 +7041,8 @@ class SseTranslator {
     }
 
     this.normalizeEventShape(evt);
+    const routed=dispatch.stream(this,evt,convertFunctionItem);
+    if(routed)return routed;
     const waitKey=evt.item_id || evt.item?.id || evt.item?.call_id;
     const fields=evt.type==="response.output_item.added" && integerFields(evt.item);
     if (waitKey && fields) {
@@ -8361,6 +8477,7 @@ function createServer() {
             attemptState.done = true;
             routes.failed(route);
             diag("UPSTREAM_NETWORK route=" + route.name + " elapsed_ms=" + (Date.now() - started) + " code=" + (err.code || "unknown"));
+            visualArchive.reset();
             const reason = attemptState.timeoutReason || `UPSTREAM_REQUEST_ERROR error=${err.message}`;
             if (scheduleUpstreamRetry(attempt, reason)) return;
             upstreamFinished = true;
@@ -10446,6 +10563,15 @@ function runMemoryCli() {
   if (process.argv[2] === "--checkpoint-search") {
     const [id, scope, query] = process.argv.slice(3);
     console.log(JSON.stringify(checkpointSearch(id, scope, query)));
+    return true;
+  }
+  if(process.argv[2]==="--memory-index"){
+    const store=getMemoryStore();
+    if(!store)throw Error("Memory disabled");
+    const projects=new Set(store.all(2000).map(x=>memoryProject(x.project)));
+    for(const project of projects)store.syncGraph(project);
+    store.close();
+    console.log("Projects scanned:",projects.size);
     return true;
   }
   const listIndex = process.argv.indexOf("--memory-list");
