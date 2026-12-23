@@ -32,7 +32,7 @@ for(const capacity of [1,2])test("generation admission and recovery on "+capacit
     const send=e=>res.write("data: "+JSON.stringify(e)+"\n\n");
     send({type:"response.created",response:{id:"resp_test",status:"in_progress",output:[]}});
     if(id==="partial")send({type:"response.output_item.done",output_index:0,item:{type:"function_call",id:"fc_x",call_id:"call_x",name:"shell_command",arguments:'{"command":"echo ok"}'}});
-    if(id==="partial"||id==="persistent"||id==="recover"&&n<3)send({type:"response.failed",response:{error:{code:"server_error",message:n===1?unknown:busy}}});
+    if(id==="partial"||id==="persistent"||id==="recover"&&n<4)send({type:"response.failed",response:{error:{code:"server_error",message:n===1?unknown:n===2?busy:"BGEN: slot 0 busy"}}});
     else send({type:"response.completed",response:{id:"resp_test",status:"completed",output:[{id:"msg_x",type:"message",role:"assistant",status:"completed",content:[{type:"output_text",text:"OK"}]}]}});
     res.end();
   });
@@ -61,7 +61,7 @@ for(const capacity of [1,2])test("generation admission and recovery on "+capacit
   assert.deepEqual(seen,["parent","helper"]);assert.equal(peak,capacity);
   assert.deepEqual(slots,[0,capacity-1]);
   if(capacity===2)return;
-  for(const [id,count] of [["recover",3],["json",2],["partial",1],["persistent",5]]){
+  for(const [id,count] of [["recover",4],["json",2],["partial",1],["persistent",5]]){
     const answer=await run(id);
     assert.equal(counts.get(id),count,id);
     if(id==="partial"||id==="persistent")assert.match(answer,/response\.failed/);

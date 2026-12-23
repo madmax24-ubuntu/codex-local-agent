@@ -7596,7 +7596,7 @@ function sendJson(res, status, obj) {
 }
 
 function slotConflict(error) {
-  return /(?:unknown command\b[^\r\n]*\bgot:\s*BYIELD\s+\d+|batch slots are active;\s*use BGEN or wait for completion)/i.test(String(error?.message||error||""));
+  return /(?:unknown command\b[^\r\n]*\bgot:\s*BYIELD\s+\d+|\bBGEN:\s*slot\s+\d+\s+(?:is\s+)?busy\b|batch slots are active;\s*use BGEN or wait for completion)/i.test(String(error?.message||error||""));
 }
 
 function createServer() {
