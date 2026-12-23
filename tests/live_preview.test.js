@@ -152,5 +152,5 @@ test("preview_package builds a valid VSIX archive", () => {
     "    print('VSIX_OK', preview_package.VERSION)",
     path.resolve(__dirname, "..")
   ], { encoding: "utf8" });
-  assert.match(out, /VSIX_OK 3\.2\.0/);
+  assert.equal(out.trim(), "VSIX_OK " + require("../package.json").version);
 });

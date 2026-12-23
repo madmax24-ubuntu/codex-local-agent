@@ -21,7 +21,7 @@ function load() {
   instance.filename=filename;
   instance.paths=Module._nodeModulePaths(path.dirname(filename));
   instance._compile(source.slice(0,source.lastIndexOf('if (process.argv.includes("--selftest"))'))+
-    "module.exports={boundedAssignment,rememberRetry,retryWireBody,captureTurnSuffixes,taskAdvice,duplicateReviewer,recentProgressEvidence,allowLedgerRetry,deliveryReport,saveCheckpoint,updateCheckpointSummary,ledgerWait,sendLedgerWait,completionProof,ledgers,trackRequirements,ledgerPolicy,ledgerDecision,prepareRequest,SseTranslator,buildCompactionContinuity,buildCompactionRecoverySummary}",filename);
+    "module.exports={draftIssue,nativeReviewWait,boundedAssignment,rememberRetry,retryWireBody,captureTurnSuffixes,taskAdvice,duplicateReviewer,recentProgressEvidence,allowLedgerRetry,deliveryReport,saveCheckpoint,updateCheckpointSummary,ledgerWait,sendLedgerWait,completionProof,ledgers,trackRequirements,ledgerPolicy,ledgerDecision,prepareRequest,SseTranslator,buildCompactionContinuity,buildCompactionRecoverySummary}",filename);
   return instance.exports;
 }
 const file=path.join(root,"attachments","test-id","pasted-text.txt");
@@ -33,6 +33,77 @@ const edit=id=>pair(id,"apply_patch",{input:"edit "+id},"Success. Updated the fo
 const plan=pair("plan","update_plan",{plan:[{step:"Only one small piece",status:"completed"}]},"Plan updated");
 const tools=["exec_command","spawn_agent","wait_agent","close_agent"].map(name=>({type:"function",name,parameters:{type:"object",properties:{message:{type:"string"}}}}));
 const make=(input,thread="original")=>({input,tools,instructions:"Use one available subagent before finalizing.",metadata:{thread_id:thread}});
+test("single slot waits only for the matching native final reviewer",()=>{
+  const api=load(),s={revision:1,check:"yes",helperIds:["reviewer"]};
+  const b=make([user("Build the app")]);
+  b.tools=tools.map(t=>t.name!=="wait_agent"?t:{...t,parameters:{type:"object",properties:{targets:{type:"array"}}}});
+  const {maps}=api.prepareRequest(b);
+  const start=message=>pair("native","spawn_agent",{message},{agent_id:"reviewer"});
+  const input=start("Проведи независимую финальную сверку");
+  const check=(input,slots=1)=>api.nativeReviewWait({input},maps,s,slots);
+  assert.equal(check(input).name,"wait_agent");
+  assert.ok(!check(input,2));
+  assert.ok(!check(start("Study the database")));
+  const resume=(id,state)=>[...input,...pair("call_review_1","wait_agent",{targets:[id]},state)];
+  assert.ok(check(resume("reviewer",{timed_out:true,status:{}})));
+  assert.ok(!check(resume("wrong",{timed_out:true})));
+  assert.ok(!check(resume("reviewer",{status:{reviewer:{completed:"OPEN"}}})));
+  assert.ok(!check([...input,user("Стоп")]));
+});
+test("verified exclusions do not hide an untested requirement",()=>{
+  const api=load(),body={},proof=["edit","tests"],scope={implementation:true,request:"Task: scope.md"};
+  const state={original:"Проверь API. Без установки пакетов.",reviewRevision:1,revision:1,items:[{by:"reviewer",status:"verified",revision:1}]};
+  api.ledgers.set(body,{state});
+  const report="Установки запрещены заданием и не выполнялись.";
+  assert.equal(api.draftIssue(scope,proof,report,body),"");
+  assert.equal(api.draftIssue(scope,proof,"Исключённая работа — установка пакетов — не выполнялась.",body),"");
+  assert.equal(api.draftIssue(scope,proof,report+" Неясности не обнаружено.",body),"");
+  assert.equal(api.draftIssue(scope,proof,"Неясно, работает ли API.",body),"evidence");
+  assert.equal(api.draftIssue(scope,proof,report+" API не проверял.",body),"scope");
+  state.original="Исправь API. Без установки пакетов.";
+  state.actions=["1. patch app.js","2. node verify.js reported exit=0 (verify independently)"];
+  assert.equal(api.draftIssue(scope,["edit"],"Исправлено.",body),"");
+  state.actions.push("3. node verify.js reported exit=1 (verify independently)");
+  assert.equal(api.draftIssue(scope,["edit"],"Исправлено.",body),"unchecked");
+  state.revision++;
+  assert.equal(api.draftIssue(scope,proof,report,body),"scope");
+});
+test("project brief and conflicts survive a narrowed completed plan",()=>{
+  const {missingDeliverable}=require("../task_ledger");
+  const doc="# Build a complete game\n- Implement player movement and collision detection.\n- Provide proper UVs and textures.\n- Add sound effects and verify playback in game.\n- Verify all changes with tests.";
+  fs.writeFileSync(path.join(root,"release_spec.md"),doc);
+  const msg='Новое задание: "release\\_spec.md"';
+  assert.equal(attachmentText(msg,root,root).text,doc);
+  assert.equal(attachmentText("Task: ../outside.md",root,root).missing,true);
+  assert.equal(attachmentText("Прочитай release_spec.md",root,root).docs,undefined);
+  assert.ok(missingDeliverable(doc,"UV = 0; errors = 0"));
+  assert.equal(missingDeliverable(doc,"UV = 12; errors = 0"),"");
+  assert.equal(missingDeliverable("Must have zero retries","retries=0"),"");
+  const b=make([user(msg),...edit("app"),...plan],"local-brief");
+  b.instructions+="\n<environment_context><cwd>"+root+"</cwd></environment_context>";
+  const api=load();
+  const r=send(api,b,"Все этапы закрыты. UV = 0; tests passed.");
+  assert.ok(JSON.stringify(api.prepareRequest(b).body.input).includes("release_spec.md"));
+  assert.equal(b.input[0].content,msg);
+  assert.ok(r.ledger);
+  assert.equal(r.call?.name,"spawn_agent");
+});
+test("review sees running local server and per-command exit markers after a patch",()=>{
+  const api=load();
+  fs.writeFileSync(path.join(root,"actions.md"),"# Implement a complete store\n- Build the site\n- Validate the API\n- Run all tests");
+  const b=make([user("Task: actions.md"),
+    ...pair("start","exec_command",{cmd:"npm run dev",yield_time_ms:2000},"Process running with session ID 1\nOutput:\nLocal: http://127.0.0.1:4173/"),
+    ...edit("app"),
+    ...pair("test","exec_command",{cmd:'node verify.js; Write-Host "verify_exit=$LASTEXITCODE"; npm test; echo test_exit:$LASTEXITCODE; curl.exe -s http://127.0.0.1:4173/state -w "%{http_code}"'},"Process exited with code 0\nOutput:\nverify_exit=0\ntest_exit:0\n51\n")
+  ],"local-actions");
+  b.instructions+="\n<environment_context><cwd>"+root+"</cwd></environment_context>";
+  api.trackRequirements(b);
+  const actions=api.ledgers.get(b).state.actions.join("\n");
+  assert.match(actions,/npm run dev reported http:\/\/127.0.0.1:4173 yield_time_ms=2000/);
+  assert.match(actions,/node verify.js reported exit=0/);
+  assert.match(actions,/npm test reported exit=0/);
+  assert.match(actions,/4173\/state .*numeric output 51/);
+});
 const send=(api,body,text="Готово. Остальное вне подтверждённого объёма.")=>{
   api.trackRequirements(body);
   const prepared=api.prepareRequest(body);

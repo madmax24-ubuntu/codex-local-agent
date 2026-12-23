@@ -33,6 +33,14 @@ function frameLabel(items,i,call,data,text) {
 
 function visualMemory(root, log = () => {}) {
   const sessions = new Map();
+  const pending = new WeakMap();
+  function usage(body,cached){
+    const state=pending.get(body);
+    if(!state||cached!==0||!state.hot.size)return;
+    log("VISION_MEMORY cache_miss released="+state.hot.size);
+    state.hot.clear();
+    pending.delete(body);
+  }
   let latest;
   function prepare(body, thread, compact, text, summary) {
     if (!thread || thread.startsWith("model:") || !Array.isArray(body.input)) return;
@@ -67,6 +75,7 @@ function visualMemory(root, log = () => {}) {
         };
         if (state.saved.has(id) && fs.existsSync(state.saved.get(id).file)) {
           if (historical && (compact || !state.hot.has(id))) reference(state.saved.get(id));
+          else if(!compact)pending.set(body,state);
           continue;
         }
         const data = Buffer.from(url.slice(match[0].length),"base64");
@@ -96,6 +105,7 @@ function visualMemory(root, log = () => {}) {
           }
           if (!historical) state.hot.add(id);
           else if (compact || !state.hot.has(id)) reference(state.saved.get(id));
+          if(!compact&&state.hot.has(id))pending.set(body,state);
         } catch { log("VISION_MEMORY storage_error keeping_original=1"); }
       }
     }
@@ -107,6 +117,6 @@ function visualMemory(root, log = () => {}) {
       else if (Array.isArray(entry.content)) entry.content.push({type:"input_text",text:hint});
     }
   }
-  return {prepare,reset:()=>sessions.clear()};
+  return {prepare,usage,reset:()=>sessions.clear()};
 }
 module.exports = visualMemory;

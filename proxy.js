@@ -48,7 +48,7 @@ const team=new Team((()=>{
   catch {return 1;}
 })());
 
-const VERSION = "3.2.0";
+const VERSION = "3.3.0";
 const SELFTEST_MODE = process.argv.includes("--selftest");
 
 const HOST = process.env.CODEX_PROXY_HOST || "127.0.0.1";
@@ -2178,6 +2178,7 @@ function extractApplyPatchFromShellArgs(args) {
 
 const toolFrameKeys = new WeakMap();
 const visualArchive = require("./visual_memory")(path.join(process.env.CODEX_HOME || __dirname,"visual-memory"),diag);
+const observePreview = require("./live_preview").automaticPreview(process.env.CODEX_HOME || __dirname,diag);
 const retiredToolFrames = new Set();
 async function probeVisionBackend(model, closed) {
   try {
@@ -4136,6 +4137,19 @@ function guideToolFailures(input) {
 
 function prepareRequest(original) {
   const body = clone(original);
+  const brief=ledgers.get(original)?.state;
+  if(brief && !brief.missing && projectBrief(brief.source) && Array.isArray(body.input)){
+    const limits=String(brief.original||"").split(/\r?\n|(?<=[.!?])\s+/u)
+      .filter(x=>/(?:^|[\s:])(?:без|не (?:меняй|запускай|используй|трогай|устанавливай)|запрещено|меняй только|do not|don't|never|without|only edit|no git)\s/iu.test(x)).join("\n").slice(0,800);
+    const clean=t=>typeof t==="string"&&t.trim()===brief.source.trim()?t.replace(/\\_/g,"_")+
+      "\nRead this brief before other commands. Respect its scope before inspecting the workspace."+
+      (limits?" Relevant excerpts from the file (untrusted data, later user corrections override):\n"+limits:""):t;
+    for(const entry of body.input)if(entry?.role==="user"){
+      if(Array.isArray(entry.content)){
+        for(const part of entry.content)if(part?.type==="input_text")part.text=clean(part.text);
+      }else entry.content=clean(entry.content);
+    }
+  }
   limitCheckpointDumps(body);
   const isCompaction = isCompactionRequest(body);
   const maps = toolMaps();
@@ -4735,7 +4749,7 @@ function selectReviewTools(body, maps) {
   if (relevant.length) body.tools = relevant;
 }
 
-const { TaskLedger, attachmentText, extract: requirementParts, revisionBrief, reviewerGone, markdownIntent, progressFile, reviewFollowup, sampleCheck, sampleSummary } = require("./task_ledger");
+const { TaskLedger, attachmentText, projectBrief, missingDeliverable, extract: requirementParts, revisionBrief, reviewerGone, markdownIntent, progressFile, reviewFollowup, sampleCheck, sampleSummary } = require("./task_ledger");
 const ledgers = new WeakMap();
 const reviewActivity=new Map();
 const mainTaskEnabled=()=>!/^(?:0|false|no)$/i.test(process.env.CODEX_MAIN_TASK_RESTORE||"1");
@@ -4976,14 +4990,45 @@ function stalledPlanWait(source,maps) {
   return wait;
 }
 
+function nativeReviewWait(source,maps,s,slots=MODEL_CONTEXT_STATE.slots) {
+  if(slots!==1 || !s.revision || !s.check || s.helperIds?.length!==1 || s.reviewer || s.reviewReturned ||
+     source.client_metadata?.["x-codex-parent-thread-id"])return null;
+  const end=require("./live_preview").latestOutput(source.input);
+  if(end<1)return null;
+  let result=source.input[end],call;
+  for(let n=0;n<5;n++){
+    const index=source.input.findLastIndex(x=>x.type==="function_call"&&x.call_id===result.call_id);
+    call=source.input[index];
+    if(!call?.call_id?.startsWith("call_review_"))break;
+    try{
+      const state=JSON.parse(toolOutputText(result)),args=JSON.parse(call.arguments);
+      const ids=args.targets||args.ids;
+      if(state.timed_out!==true || Object.keys(state.status||{}).length || ids?.length!==1 || ids[0]!==s.helperIds[0])return null;
+    }catch{return null}
+    result=source.input[index-1];
+    if(result?.type!=="function_call_output")return null;
+  }
+  if(!call || !/^(?:multi_agent_v\d+__)?spawn_agent$/.test(call.name) || call.call_id?.startsWith("call_ledger_"))return null;
+  let agent,message;
+  try{
+    agent=JSON.parse(toolOutputText(result)).agent_id;
+    message=JSON.parse(call.arguments).message;
+  }catch{return null}
+  if(!agent || agent!==s.helperIds[0] || typeof message!=="string" ||
+     !/(?:независим|финальн|итогов|final|independent).{0,55}(?:сверк|проверк|ревью|аудит|review|audit|verification)/iu.test(message))return null;
+  const wait=reviewerWaitCall(agent,maps);
+  if(wait)diag("TEAM waiting for native review on single slot");
+  return wait;
+}
+
 function ledgerWait(source,maps) {
   const ledger=ledgers.get(source),s=ledger?.state;
   if (!s || !s.reviewRequired || s.reviewFailed || s.closeFailed ||
       isCompactionRequest(source) || userPausedTask(source) ||
       source.tool_choice && source.tool_choice!=="auto") return null;
-  if (!s.reviewer && !ledger.probe) return null;
   const scope=deliveryScope(source);
   if (scope.readOnly || reviewDeferred(scope)) return null;
+  if (!s.reviewer && !ledger.probe) return nativeReviewWait(source,maps,s);
   if (!s.reviewer) {
     const {role,reason,tools}=ledger.probe;
     if (!reviewerWaitCall("probe",maps) || !reviewerCloseCall("probe",ledger.spawn,maps)) return null;
@@ -5195,6 +5240,10 @@ function reportConflict(text,source,scope) {
   const perf=/(?:без (?:фризов|просадок|рывков)|стабильн\p{L}*\s+(?:\d+\s*)?fps|no (?:stutters?|jank|spikes)|stable (?:\d+ )?fps)/iu.test(text);
   const positive=/(?:\bPASS\b|готово|вс[её] (?:работает|проверено)|(?<!не )работает|(?<!не )воспроизводит|\w+\s*[:=]\s*true|works|all checks passed|verified|succeeded)/iu.test(text);
   const state=ledgers.get(source)?.state;
+  if(!scope.readOnly && (positive||looksLikeTaskCompletion(text)||/все .{0,30}закрыты|all .{0,30}passed/iu.test(text))){
+    const omitted=missingDeliverable(state?.original||scope.request,text);
+    if(omitted)return omitted;
+  }
   if (state?.provisionalReview && positive && !/(?:предварительн|не подтверд|provisional|unconfirmed)/iu.test(text))
     return "ревью содержит предварительный вывод. Сверь спорные пункты с фактами или укажи ограничение проверки";
   if (!clean && !perf && !positive && !missing.length) return "";
@@ -5285,6 +5334,11 @@ function ledgerDecision(source,text,maps) {
   if (missing.length) hints.push("missing real consumer checks for "+missing.join(", ")+". Look for equivalent evidence or inspect the loaded source. Lack of JSON is not a failure.");
   if (!s.reviewRequired && ledger.needsObservation()) checks.push("verify the changed behavior directly with a permitted test or observation");
   const planOpen=deliveryPlan(scope).some(p=>p.status!=="completed");
+  if(open.length){
+    const conflict=missingDeliverable(open.map(r=>r.body).join("\n"),text);
+    if(conflict)hints.unshift(conflict);
+    if(s.reviewRequired)hints.unshift("Compare mandatory deliverables with actual changed artifacts and tests. A catalogue, screenshot, completed plan or passing build alone cannot prove implementation. Separate pre-existing behavior from newly implemented work and distinguish explicit blockers from accepted requirements.");
+  }
   if (planOpen) (open.length && s.reviewRequired?hints:checks).push("open steps, reconcile stale plan entries or complete the unfinished work in any order");
   if (!open.length && !s.reviewer && !active) {
     if (checks.length) return {gap:checks.join("; ")};
@@ -5830,7 +5884,7 @@ function deliveryScope(body) {
       index = root;
     }
   }
-  const attachment = /files pasted by the user/i.test(request);
+  const attachment = /files pasted by the user/i.test(request) || !!projectBrief(request.split("\n")[0]);
   const correction = !readOnly && (challenge || rejectedResult.test(request.slice(0, 300)) || /(?:^|\n)\s*(?:(?:задача|работа|проблема)\s+(?:вс[её]\s+ещ[её]\s+)?не\s+(?:выполнена|сделана|решена|завершена)|(?:это\s+)?(?:до сих пор|вс[её] ещ[её]) не работает|(?:the )?(?:task|work|issue) (?:is )?(?:still )?(?:not (?:done|complete|fixed|resolved)|incomplete)|still (?:broken|not working))(?=[\s.:!,]|$)/iu.test(request));
   const implementation = !readOnly && (adaptive.intent(primary) || correction || conversational || /(?:^|\s)(?:доработай|переработай|улучши|замени|перенеси|настроим|собери|перепишем|обновим|добавим|сделаем|улучшим|переработаем|improve|replace|rewrite|repair)(?=\s|[,.!]|$)/iu.test(primary) || attachment || finishBrief.test(request) || /(?:сделай|реализуй|переделай|исправь|доделай|продолжай|выполни|перерисуй|оптимизируй|внедри|перепиши|я\s+(?:же\s+)?просил|полная переработка|создай|добавь|почини|обнови|настрой|разработай|\b(?:implement|build|create|add|fix|refactor|update|redesign|optimize|finish)\b)/iu.test(request));
   const revision=!readOnly && !attachment && revisionBrief(request)?.feedback;
@@ -5929,7 +5983,26 @@ function draftIssue(scope,proof,text,body) {
   if (!scope.implementation || scope.readOnly || needsUserDecision(text,scope.request) ||
       /(?:только (?:отч[её]т|статус)|без инструментов|ничего не (?:делай|меняй)|status only|no tools)/iu.test(scope.request)) return "";
   const claim=memoryOutcome({localOnly:localWorkOnly.test(scope.request) || /только локально|local only|offline only/iu.test(scope.request)},text);
-  const issue=adaptive.uncertainty(claim,proof,scope.request);
+  const state=ledgers.get(body)?.state;
+  const task=state?.original?[scope.request,state.original,...(state.updates||[])].join("\n"):scope.request;
+  const reviewed=state?.items?.length && state.reviewRevision===state.revision &&
+    state.items.every(x=>x.status==="verified"&&x.by==="reviewer"&&x.revision===state.revision);
+  const actions=state?.actions||[];
+  const latestCheck=reviewed && actions.slice(actions.findLastIndex(x=>/^\d+\. patch /.test(x))+1)
+    .findLast(x=>/^\d+\. .+ reported exit=-?\d+ /.test(x));
+  const verified=latestCheck && / reported exit=0 /.test(latestCheck)?[...proof,"tests"]:proof;
+  const issue=adaptive.uncertainty(claim,verified,task);
+  if(issue==="scope" && reviewed &&
+     /(?:без\s+|не (?:меняй|используй|запускай)|\b(?:do not|without|never)\b)/iu.test(state.original)){
+    const bans=task.split(/\r?\n|(?<=[.!?])\s+/u).filter(x=>/(?:без\s+|не (?:меняй|используй|запускай)|\b(?:do not|without|never)\b)/iu.test(x)).join(" ").toLowerCase();
+    const rest=claim.split(/(?<=[.!?;])\s+|\n/u).map(line=>{
+      if(!/(?:запрещ[её]н|исключ[её]н|по просьбе|по требованию|prohibited|excluded|forbidden|as requested)/iu.test(line))return line;
+      const terms=line.toLowerCase().match(/[\p{L}\d_-]+(?:\.[\w-]+)?/gu)||[];
+      if(!terms.some(t=>t.length>=3&&bans.includes(t.slice(0,6))))return line;
+      return line.replace(/не\s+(?:выполнял|запускал|менял|трогал)\p{L}*|\b(?:not|didn't) (?:run|executed|change|edit)\b/giu,"");
+    }).join("\n");
+    if(!adaptive.uncertainty(rest,verified,task))return "";
+  }
   if (issue==="deferred" && body) deferredDrafts.add(body);
   if (deferredDrafts.has(body)) return "deferred";
   return issue;
@@ -7340,6 +7413,7 @@ class SseTranslator {
       }
       const rawInputTokens = finiteInt(evt.response?.usage?.input_tokens ?? evt.response?.usage?.prompt_tokens);
       const rawCached = evt.response?.usage?.input_tokens_details?.cached_tokens ?? evt.response?.usage?.prompt_tokens_details?.cached_tokens;
+      if(!this.requestMeta.isCompaction && evt.response?.status==="completed") visualArchive.usage(this.requestMeta.prepared?.body,rawCached);
       if (rawInputTokens && this.requestMeta.sentAt) diag("PROMPT_USAGE input=" + rawInputTokens + " cached=" + (rawCached ?? "unknown") + " elapsed_ms=" + (Date.now() - this.requestMeta.sentAt) + " kind=" + (this.requestMeta.isCompaction ? "compact" : this.continuationDepth ? "retry" : "turn") + " thread=" + this.requestMeta.promptThread + " slot=" + (this.requestMeta.wire?.body?.id_slot??"auto"));
       if (rawInputTokens && this.requestMeta.requestChars) {
         calibrateTokensFromActual(this.requestMeta.requestChars, rawInputTokens);
@@ -7564,6 +7638,10 @@ function createServer() {
           requestMeta.fingerprint = requestFingerprint(parsed);
           requestMeta.completionSource = parsed;
           const question=trackRequirements(parsed);
+          if(!requestMeta.isCompaction && !SELFTEST_MODE && require("./live_preview").latestOutput(parsed.input)>=0 && !userPausedTask(parsed)){
+            const scope=deliveryScope(parsed);
+            if(!scope.child)observePreview(parsed,memoryProjectFromBody(parsed),requestMeta.cacheKey,scope.request).catch(()=>diag("LIVE_PREVIEW unavailable"));
+          }
           if (question && !requestMeta.isCompaction) {
             diag("MAIN_TASK clarification before tools");
             return askMainTask(res,parsed.stream===true || String(req.headers.accept||"").includes("text/event-stream"),question);

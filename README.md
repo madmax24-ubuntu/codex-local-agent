@@ -8,7 +8,7 @@
 
 ## Windows x64 · One-click setup
 
-**[Download Install-Windows.cmd](https://github.com/madmax24-ubuntu/codex-local-agent/releases/download/v3.2.0/Install-Windows.cmd)** · [Portable ZIP](https://github.com/madmax24-ubuntu/codex-local-agent/releases/download/v3.2.0/codex-local-agent-v3.2.0.zip)
+**[Download Install-Windows.cmd](https://github.com/madmax24-ubuntu/codex-local-agent/releases/download/v3.3.0/Install-Windows.cmd)** · [Portable ZIP](https://github.com/madmax24-ubuntu/codex-local-agent/releases/download/v3.3.0/codex-local-agent-v3.3.0.zip)
 
 Start your inference server and double-click the downloaded installer. It checks the archive's SHA-256, installs under `%LOCALAPPDATA%\CodexLocalAgent`, opens VS Code and adds a desktop shortcut. The default server is `http://127.0.0.1:8080`. If it is unavailable, enter the URL of your trusted server. Choose a model if prompted. Open your project folder in the new window and select Codex.
 
@@ -20,7 +20,16 @@ For a custom location extract the **Portable ZIP** into a short writable path ou
 
 Portable refreshes the model label from the server on launch, keeping the model ID and session history intact. Set `CLA_DISPLAY_NAME` to pin a label or use `--display-name` with install.py. Run `Start-Windows.cmd --configure` to reset a pinned label after clearing the variable or to change the model ID or context.
 
-## What's new in 3.2
+## What's new in 3.3.0
+
+- **Project briefs.** Send `Task: "docs/release_spec.md"` to track requirements from a local Markdown or text file within the workspace. The agent brings restrictions forward, records checks after edits and compares the result with the original brief.
+- **Review on a single inference slot.** For a recognized final review, the agent can wait for the same helper across timeouts without sending a competing model request. The wait is bounded. Reviewers receive the reported local server address and supported per-command test results.
+- **Image history.** If the backend reports zero cached tokens after a tool image, the agent replaces previously viewed tool images with local references on subsequent requests. The model can reopen the originals. A new image or a reviewer switch can still trigger prompt processing.
+- **Live Preview.** In Live mode the agent recognizes supported local server launches, including Windows npm wrappers, and can open the page automatically in VS Code. Supported Blender outputs can open in the viewer. Background mode keeps previews closed.
+
+Tested with Muse Glimmer 1.5 on Strata and Codex CLI 0.177.1. The Windows package pins the Codex extension to 26.825.51511. Compatibility with other Codex versions is not guaranteed.
+
+## Live Preview in 3.2
 
 - **Live Preview and Live Mode (`auto` / `live` / `background`).** Visual work opens side-by-side inside VS Code via the bundled `codex-local-agent.live-preview` extension (`simpleBrowser.api.open` for loopback dev servers with HMR and standalone HTML, `vscode.open` for workspace images/renders). Existing preview tabs are reused across updates and restarts without stealing focus or spending model tokens.
 - **Visible isolated Playwright.** When `live_preview` mode is `auto` or `live`, `mcp_supervisor.js` removes `--headless` for isolated Playwright sessions so you can watch navigation, clicks, and form checks live. In `background` mode Playwright stays headless. Restart Portable VS Code after changing modes.

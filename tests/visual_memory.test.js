@@ -8,6 +8,17 @@ const png="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAA
 const shot=id=>[{type:"function_call",name:"view_image",call_id:id},{type:"function_call_output",call_id:id,output:[{type:"input_text",text:"hero.png"},{type:"input_image",image_url:png}]}];
 const done={role:"assistant",content:"Blue background"};
 const user={role:"user",content:"Continue"};
+test("release only after confirmed miss, preserve explicit reopens",t=>{
+  const a=archive(setup(t));
+  for(const cached of [123,undefined,0]){
+    const body={input:shot("a")};
+    a.prepare(body,"one",false,String,()=>false);
+    assert.ok(JSON.stringify(body).includes(png));
+    a.usage(body,cached);
+    assert.equal(JSON.stringify(run(a,[...shot("a"),done])).includes(png),cached!==0);
+  }
+  assert.ok(JSON.stringify(run(a,[...history,...shot("b")])).includes(png));
+});
 const history=[...shot("a"),done,user];
 const run=(a,input,thread="one",compact=false)=>{
   const body={input:structuredClone(input)};

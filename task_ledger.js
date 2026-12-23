@@ -324,6 +324,8 @@ function sampleSummary(samples) {
 }
 
 function evidenceProblem(evidence,compare,item,independent) {
+  const conflict=missingDeliverable(item.body,evidence);
+  if(conflict)return conflict;
   if (item.probe || independent) {
     for (const block of evidence.match(/\{[^{}]{0,2048}\}/g)||[]) {
       const row=args(block);
@@ -367,6 +369,27 @@ function functionalCheck(name,a,out,bad) {
 
 function recordAction(s,name,call,a,out) {
   let label="";
+  if(/^(?:exec_command|shell_command)$/.test(name)){
+    const cmd=String(a?.cmd||a?.command||"").trim();
+    const start=cmd.match(/^(?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run\s+)?(?:dev|start|serve)(?=\s|$)/i);
+    const local=out.replace(/\x1b\[[0-9;]*m/g,"").match(/^\s*Local:\s*(https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d{2,5})\/?\s*$/im);
+    if(start&&local&&/Process running with session ID/i.test(out))
+      remember(s,start[0]+" reported "+local[1]+(Number.isSafeInteger(a.yield_time_ms)?" yield_time_ms="+a.yield_time_ms:""));
+    if(/^(?:Process exited with code|Exit code:)\s*0\s*$/im.test(out)){
+      const get=cmd.match(/(?:^|;)\s*(?:curl(?:\.exe)?|Invoke-WebRequest|Invoke-RestMethod)\s+(?:-[a-zA-Z]+\s+)*["']?(https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d{2,5}\/[\w./-]{0,48})(?=["'\s;]|$)/i);
+      if(get){
+        const n=out.match(/(?:^Output:\s*\r?\n|^)(-?\d{1,8})\s*$/im);
+        remember(s,"requested "+get[1]+(n?" | numeric output "+n[1]:"")+" (verify independently)");
+      }
+      const shell=cmd.replace(/"[^"\r\n]*"|'[^'\r\n]*'/g,t=>/^"\w{0,30}exit[:=]\$LASTEXITCODE"$/i.test(t)?t.slice(1,-1):"__quoted__");
+      if(shell.includes(";")&&!/["'{}|&\r\n]/.test(shell)){
+        for(const m of shell.matchAll(/(?:^|;)\s*((?:node|py|python3?)\s+[\w.-]+\.(?:m?js|py)|(?:npm|pnpm|yarn|cargo|go)\s+(?:run\s+)?(?:test|build))\s*;\s*(?:Write-Host|echo)\s+(\w{0,30}exit)[:=]\$LASTEXITCODE(?=\s*(?:;|$))/gi)){
+          const codes=[...out.matchAll(new RegExp("^"+m[2]+"[:=](-?\\d+)\\s*$","gim"))];
+          if(codes.length===1)remember(s,m[1]+" reported exit="+codes[0][1]+" (verify independently)");
+        }
+      }
+    }
+  }
   if (name==="update_plan" && Array.isArray(a?.plan)) {
     if (a.plan.length && !/invalid|rejected|provide 1-64|isError":true/i.test(out))
       s.planAction=call.namespace==="mcp__task_plan" || call.name==="mcp__task_plan__update_plan"?"task_plan.update_plan":"update_plan";
@@ -411,7 +434,46 @@ function remember(s,label) {
   if (actions.length>32) actions.splice(8,1);
 }
 
-function attachmentText(source,home) {
+function missingDeliverable(requirements,evidence){
+  if(!requirements||!evidence)return "";
+  const lines=String(requirements).split(/\r?\n|(?<=[.!?])\s+/u);
+  for(const [,label] of String(evidence).matchAll(/(?:^|[^\p{L}\d_-])([\p{L}][\p{L}\d_-]{1,39})\s*["']?\s*[:=]\s*(?:0(?:\.0+)?|false|null|none|отсутствует)(?![.\d\p{L}_])/giu)){
+    const word=label.toLowerCase().replace(/s$/,"");
+    if(/^(?:error|fail|failure|warning|issue|exit|status|code|count|result|missing|invalid|unresolved|defect|ошибки|ошибок|дефектов|проблем)$/.test(word))continue;
+    for(const line of lines){
+      if(!/(?:\b(?:required?|requires|proper|provide|include|must have|must contain|needs?|at least|mandatory|with)\b|необходим|обязател|добавить|нужн|долж\p{L}* (?:быть|содержать))/iu.test(line))continue;
+      if(/(?:\b(?:no|not|without|optional|zero|false|none|remove|disable|avoid|exclude|prevent|eliminate)\b|\b0\b|(?:^|\s)(?:не|без|ноль|удалить|исключить)\s)/iu.test(line))continue;
+      if(line.toLowerCase().split(/[^\p{L}\d_-]+/u).some(t=>t.replace(/s$/,"")===word))
+        return "Reconcile a zero or absent value for "+label+" with the requirement: "+one(line).slice(0,200)+". Verify the actual artifact. If zero is intended, explain the acceptance criterion.";
+    }
+  }
+  return "";
+}
+
+function projectBrief(source) {
+  const m=String(source).trim().match(/^(?:(?:новое\s+)?(?:задание|задача|тз|техзадание)|(?:new\s+)?(?:task|brief|assignment)|(?:выполни|реализуй|сделай)(?:\s+(?:задачу|задание))?\s+(?:по|из)(?:\s+файла)?|(?:implement|follow|execute)(?:\s+the)?(?:\s+(?:task|brief|instructions))?(?:\s+(?:in|from))?)\s*[:—-]?\s*([`"']?)([^"'`\r\n]+?\.(?:md|markdown|txt))\1[.!]?$/iu);
+  return m?.[2].replace(/\\([_*])/g,"$1");
+}
+
+function attachmentText(source,home,project) {
+  const requested=projectBrief(source);
+  if(requested && project && project!=="global"){
+    try {
+      if(!path.isAbsolute(project)||/^[\\/]{2}/.test(requested)||/^[\\/]{2}/.test(project))throw Error();
+      const root=fs.realpathSync.native(project);
+      const local=file=>{
+        const rel=path.relative(root,file);
+        if(!rel||path.isAbsolute(rel)||rel.split(path.sep).some(part=>part===".."||part===".git"||part.includes(":")))throw Error();
+        return file;
+      };
+      const file=local(fs.realpathSync.native(local(path.resolve(root,requested))));
+      const stat=fs.statSync(file);
+      if(!stat.isFile()||stat.size>1024*1024||!/[.](?:md|markdown|txt)$/i.test(file))throw Error();
+      const text=fs.readFileSync(file,"utf8").replace(/^\uFEFF/,"").trim();
+      if(!text||text.includes("\0"))throw Error();
+      return {text,docs:[text],missing:false};
+    }catch{return {text:"",missing:true}}
+  }
   if (!/files pasted by the user/i.test(source)) return {text:source,missing:false};
   const docs = [];
   let missing = false;
@@ -500,7 +562,7 @@ class TaskLedger {
     } catch(e) {
       if (e.code!=="ENOENT") throw e;
       if (restore || existingOnly) return;
-      const document=attachmentText(source,home);
+      const document=attachmentText(source,home,project);
       const {text,missing}=document;
       if (!text && !missing) return;
       this.state={key,source,original:text,missing,items:documentRows(document),updates:[],seen:{},revision:0,rounds:0,attempts:0};
@@ -517,7 +579,7 @@ class TaskLedger {
       this.dirty=true;
     }
     if (s.missing) {
-      const retry=attachmentText(s.source,home);
+      const retry=attachmentText(s.source,home,project);
       if (!retry.missing) {
         s.original=retry.text;
         s.items=documentRows(retry);
@@ -875,4 +937,4 @@ class TaskLedger {
   }
 }
 
-module.exports={TaskLedger,attachmentText,extract,revisionBrief,reviewerGone,markdownIntent,progressFile,reviewFollowup,sampleCheck,sampleSummary};
+module.exports={TaskLedger,attachmentText,projectBrief,missingDeliverable,extract,revisionBrief,reviewerGone,markdownIntent,progressFile,reviewFollowup,sampleCheck,sampleSummary};

@@ -1,11 +1,11 @@
 @echo off
 setlocal DisableDelayedExpansion
 set "CLA_DEST=%LOCALAPPDATA%\CodexLocalAgent\@BUILD@"
-set "CLA_ZIP=https://github.com/madmax24-ubuntu/codex-local-agent/releases/download/v3.2.0/codex-local-agent-v3.2.0.zip?build=@BUILD@"
+set "CLA_ZIP=https://github.com/madmax24-ubuntu/codex-local-agent/releases/download/v3.3.0/codex-local-agent-v3.3.0.zip?build=@BUILD@"
 set "CLA_HASH=@HASH@"
 if exist "%CLA_DEST%\Start-Windows.cmd" goto start
 echo Downloading Codex Local Agent...
-powershell.exe -NoProfile -Command "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $stage=$env:CLA_DEST+'-'+[guid]::NewGuid().ToString('N'); [void][IO.Directory]::CreateDirectory($stage); $zip=Join-Path $stage 'agent.zip'; Invoke-WebRequest -UseBasicParsing -Uri $env:CLA_ZIP -OutFile $zip; if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $env:CLA_HASH) { throw 'Archive changed. Download the current installer from GitHub.' }; Expand-Archive -LiteralPath $zip -DestinationPath $stage; [IO.Directory]::Move((Join-Path $stage 'codex-local-agent-v3.2.0'),$env:CLA_DEST); Remove-Item -LiteralPath $zip; [IO.Directory]::Delete($stage)"
+powershell.exe -NoProfile -Command "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $stage=$env:CLA_DEST+'-'+[guid]::NewGuid().ToString('N'); [void][IO.Directory]::CreateDirectory($stage); $zip=Join-Path $stage 'agent.zip'; Invoke-WebRequest -UseBasicParsing -Uri $env:CLA_ZIP -OutFile $zip; if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $env:CLA_HASH) { throw 'Archive changed. Download the current installer from GitHub.' }; Expand-Archive -LiteralPath $zip -DestinationPath $stage; [IO.Directory]::Move((Join-Path $stage 'codex-local-agent-v3.3.0'),$env:CLA_DEST); Remove-Item -LiteralPath $zip; [IO.Directory]::Delete($stage)"
 if errorlevel 1 (
     echo Download failed. Please retry with the latest installer.
     pause

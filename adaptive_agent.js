@@ -114,7 +114,7 @@ function uncertainty(text,proof,request="") {
   const prose=scopedProse(text,request);
   if (/(?:остав(?:ил[аи]?|лен[оаы]?)|отлож(?:ил[аи]?|ен[оаы]?)|перен[её]с(?:ла|ли)?)[^.!\n]{0,80}(?:на потом|на позже|на следующ|до следующ)|(?:ещ[её] (?:не сделано|предстоит|не готово)|пока не (?:доделал|исправил|реализовал))|\b(?:left|saved|deferred|postponed|put off)\b[^.!?\n]{0,90}\b(?:for later|until later|until next|for next|to the next)|\b(?:still pending|remains unfinished|not yet implemented)\b/iu.test(prose)) return "deferred";
   if (/(?:не удалось|не провер[яие]|не выполнял|не запускал|не трогал|не менял|вне (?:задачи|объ[её]ма)|not (?:checked|tested|run|changed|verified)|did(?: not|n't) (?:change|run|test|verify)|could not|out of scope)/iu.test(prose)) return "scope";
-  if (/(?:не уверен|нет уверенности|сомневаюсь|под вопросом|неясно|не могу подтвердить|вероятно|предположительно|вроде бы|должн[оаы]? (?:теперь )?(?:работать|помочь|исправить)|скорее всего|\b(?:unsure|uncertain|not (?:quite )?sure|not confident|cannot confirm|probably|presumably|should (?:now )?work|appears to be|might (?:work|fix))\b)/iu.test(prose)) return "evidence";
+  if (/(?:не уверен|нет уверенности|сомневаюсь|под вопросом|неясно(?!\p{L})|не могу подтвердить|вероятно|предположительно|вроде бы|должн[оаы]? (?:теперь )?(?:работать|помочь|исправить)|скорее всего|\b(?:unsure|uncertain|not (?:quite )?sure|not confident|cannot confirm|probably|presumably|should (?:now )?work|appears to be|might (?:work|fix))\b)/iu.test(prose)) return "evidence";
   if (!proof.some(p=>["tests","observed"].includes(p)) && !skipChecks.test(request) &&
       /(?:исправь|почини|устрани|починить|исправить|\b(?:fix|repair|resolve)\b)/iu.test(request)) return "unchecked";
   return "";
