@@ -204,6 +204,7 @@ async function refreshUpstreamProps(force = false) {
       if (!props && routes.enabled && routes.status().route === "offline") return MODEL_CONTEXT_STATE;
       if (props && typeof props === "object") {
         MODEL_CONTEXT_STATE.slots=Number(props.total_slots)||1;
+        MODEL_CONTEXT_STATE.slotCapacity=Number(props.total_slots)||0;
         nCtx = Number(props.default_generation_settings?.n_ctx || props.n_ctx || 0) || 0;
         modelKey = String(props.model_path || props.model_alias || "");
       }
@@ -7594,7 +7595,31 @@ function sendJson(res, status, obj) {
   res.end(data);
 }
 
+function slotConflict(error) {
+  return /(?:unknown command\b[^\r\n]*\bgot:\s*BYIELD\s+\d+|batch slots are active;\s*use BGEN or wait for completion)/i.test(String(error?.message||error||""));
+}
+
 function createServer() {
+  const lanes=new Map();
+  function admit(slot,res,start) {
+    if(res.destroyed||res.writableEnded)return;
+    const queue=lanes.get(slot)||[];
+    lanes.set(slot,queue);
+    const release=()=>{
+      res.off("finish",release);
+      res.off("close",release);
+      const i=queue.indexOf(start);
+      if(i<0)return;
+      queue.splice(i,1);
+      if(!queue.length)lanes.delete(slot);
+      else if(i===0)queue[0]();
+    };
+    res.once("finish",release);
+    res.once("close",release);
+    queue.push(start);
+    if(queue.length===1)start();
+    else diag("SLOT_QUEUE waiting slot="+slot+" ahead="+(queue.length-1));
+  }
   return http.createServer((req, res) => {
     req.on("error", err => {
       diag(`CLIENT_REQ_ERROR code=${err?.code || "unknown"} error=${err?.message || err}`);
@@ -7678,6 +7703,7 @@ function createServer() {
             await refreshUpstreamProps(fresh);
             MODEL_CONTEXT_STATE.lastReasoningTurn = turn;
           }
+          if (!usesTemplateThinking() || requestMeta.isCompaction) await refreshUpstreamProps(false);
           const prepared = prepareRequest(parsed);
           const finishTail=!requestMeta.isCompaction && captureTurnSuffixes(prepared.body,parsed);
           requestMeta.prepared = prepared;
@@ -7847,6 +7873,7 @@ function createServer() {
         let responseCommitted = false;
         let visionRetries = 0;
         let engineRetries = 0;
+        let slotRetries = 0;
         const pendingFrameKeys = new Set();
         let responseCompletedForwarded = false;
         let retryTimer = null;
@@ -7897,6 +7924,13 @@ function createServer() {
             }
             if (!downstreamClosed && !res.writableEnded && !res.destroyed) startUpstreamAttempt(attempt + 1);
           }, delay);
+          return true;
+        };
+        const retrySlot = (error,attempt) => {
+          if (!slotConflict(error) || !requestMeta.prepared || responseCommitted || downstreamClosed ||
+              res.destroyed || res.writableEnded || slotRetries>=4) return false;
+          if (!scheduleUpstreamRetry(attempt,"engine_slot_busy")) return false;
+          slotRetries++;
           return true;
         };
         const retryOverflow = (error, attempt) => {
@@ -8048,6 +8082,12 @@ function createServer() {
                 let evt = null;
                 try { evt = JSON.parse(payload); } catch {}
                 const failure = evt?.response?.error || evt?.error || evt;
+                if (onPrimaryCompleted && ["response.failed","error","response.incomplete"].includes(evt?.type) && retrySlot(failure,attempt)) {
+                  streamFinished=attemptState.done=true;
+                  attemptBuffer.length=0;
+                  ures.destroy();
+                  return;
+                }
                 if (onPrimaryCompleted && !responseCommitted && ["response.failed", "error", "response.incomplete"].includes(evt?.type) && contextOverflowError(failure)) {
                   if (requestMeta.isCompaction || retryOverflow(failure, attempt)) {
                     streamFinished = attemptState.done = true;
@@ -8392,7 +8432,16 @@ function createServer() {
             upstreamFinished = true;
             const raw = Buffer.concat(rc);
             let output = raw;
-            if (inspectFailure && !responseCommitted && !contextOverflowError(raw.toString("utf8"))) {
+            let busy=false;
+            if (requestMeta.prepared && !responseCommitted && raw.length<65536 && /application\/(?:problem\+)?json/i.test(String(ures.headers["content-type"]))) {
+              try {
+                const obj=JSON.parse(raw.toString("utf8"));
+                const failure=obj?.response?.error||obj?.error||((ures.statusCode>=400||obj?.type==="error")?obj:null);
+                busy=slotConflict(failure);
+                if (busy && retrySlot(failure,attempt)) { upstreamFinished=false; return; }
+              } catch {}
+            }
+            if (!busy && inspectFailure && !responseCommitted && !contextOverflowError(raw.toString("utf8"))) {
               if (scheduleUpstreamRetry(attempt, "status_" + ures.statusCode)) {
                 upstreamFinished = false;
                 return;
@@ -8611,7 +8660,15 @@ function createServer() {
           if (upstreamResponse && !upstreamResponse.destroyed) upstreamResponse.destroy();
           if (ureq && !ureq.destroyed) ureq.destroy();
         });
-        startUpstreamAttempt(0);
+        const capacity=MODEL_CONTEXT_STATE.slotCapacity;
+        const slot=capacity===1?0:requestMeta.prepared?.body?.id_slot;
+        if(isResponses && capacity>0 && Number.isInteger(slot) && slot>=0 && slot<capacity){
+          const queuedAt=Date.now();
+          admit(slot,res,()=>{
+            if(Date.now()-queuedAt>20)diag("SLOT_QUEUE admitted slot="+slot+" waited_ms="+(Date.now()-queuedAt));
+            startUpstreamAttempt(0);
+          });
+        }else startUpstreamAttempt(0);
       } catch (err) {
         if (!res.headersSent) sendJson(res, 500, {
           error: "proxy error",
