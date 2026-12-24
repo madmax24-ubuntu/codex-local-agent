@@ -4284,7 +4284,8 @@ function prepareRequest(original) {
   if (!SELFTEST_MODE) visualArchive.prepare(body,requestCacheKey(original),isCompaction,messageContentText,isCompactionSummaryItem);
   bridgeVisionToolOutputs(body, isCompaction);
   retireHistoricalFrames(body);
-  const postCompactToolPruning = isCompaction
+  const hasCompactionSummary = Array.isArray(body.input) && body.input.some(isCompactionSummaryItem);
+  const postCompactToolPruning = hasCompactionSummary
     ? prunePostCompactionToolOutputs(body)
     : { truncated: 0, beforeChars: 0, afterChars: 0, deferred: true };
   rewriteTools(body, maps);
