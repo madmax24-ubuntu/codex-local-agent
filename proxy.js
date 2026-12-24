@@ -968,9 +968,18 @@ const priorPromptShapes = new Map();
 
 const managedReview=new WeakSet();
 const reviewRedirect="Agent creation was skipped under the current delegation limits. Continue with the existing evidence, handle open findings or return the verified outcome.";
-function duplicateReviewer(item,source) {
+const reviewMarker="Proxy requested the independent requirement review. Do not repeat this call.";
+function nativeSpawn(item) {
   return item?.type==="function_call" && /^(?:multi_agent_v\d+__)?spawn_agent$/.test(item.name) &&
-    (!item.namespace || /^multi_agent_v\d+$/.test(item.namespace)) && managedReview.has(source);
+    (!item.namespace || /^multi_agent_v\d+$/.test(item.namespace));
+}
+function duplicateReviewer(item,source) {
+  if (!nativeSpawn(item)) return false;
+  if (managedReview.has(source)) return true;
+  let message;
+  try { message=(typeof item.arguments==="string"?JSON.parse(item.arguments):item.arguments)?.message; } catch { return false; }
+  return typeof message==="string" && (message.trim()===reviewMarker ||
+    !!ledgers.get(source)?.state?.rounds && /^Read-only review\. Do not edit or delegate\. Review pending IDs only/i.test(message));
 }
 const taskNotes=new WeakMap();
 const stalledWork=new WeakMap();
@@ -3920,7 +3929,7 @@ function rewriteHistoryNode(node, maps, repairs = []) {
 
   if (node.type === "function_call") {
     if (node.call_id?.startsWith("call_ledger_") && /(?:^|__)spawn_agent$/.test(node.name))
-      node.arguments=JSON.stringify({message:"Proxy requested the independent requirement review. Do not repeat this call."});
+      node.arguments=JSON.stringify({message:reviewMarker});
     if (node.arguments && typeof node.arguments === "object") {
       node.arguments = JSON.stringify(node.arguments);
     } else {
@@ -5189,10 +5198,12 @@ function ledgerPolicy(source,body) {
   const closed=s.reviewCloseCall && tail?.call_id===s.reviewCloseCall && !s.incompleteReview;
   const progress=s.progressCall && tail?.call_id===s.progressCall;
   const returning=isCompactionSummaryItem(tail) || isUserMessageItem(tail) && (ledger.resume || isExplicitResume(messageContentText(tail.content).trim()));
+  if (s.checkedBatch && tail?.call_id===s.checkedBatch && !s.reviewer && ledger.pending().length && ledger.prerequisites())
+    taskAdvice(body,"A successful check covers only its tested behavior. Resolve unmet prerequisites before scaling up."+ledger.prerequisites());
   if ((closed || progress || returning) && !s.reviewer && ledger.pending().length) {
     const note=closed?"The reviewer has been released. No further wait or close is needed. The proxy handles follow-up review. Continue the first unresolved part now. ":"";
     const reminder=ledger.reconcile();
-    const text=note+reminder+(reminder?recentProgressEvidence(source):"");
+    const text=note+reminder+(reminder?recentProgressEvidence(source):"")+ledger.prerequisites();
     if (text) body.input.push({type:"message",role:"developer",content:[{type:"input_text",text}]});
   }
   if (s.probeActive && s.reviewer && team.limit===1) managedReview.add(source);
@@ -5340,7 +5351,7 @@ function ledgerDecision(source,text,maps) {
     if(conflict)hints.unshift(conflict);
     if(s.reviewRequired)hints.unshift("Compare mandatory deliverables with actual changed artifacts and tests. A catalogue, screenshot, completed plan or passing build alone cannot prove implementation. Separate pre-existing behavior from newly implemented work and distinguish explicit blockers from accepted requirements.");
   }
-  if (planOpen) (open.length && s.reviewRequired?hints:checks).push("open steps, reconcile stale plan entries or complete the unfinished work in any order");
+  if (planOpen) (open.length && s.reviewRequired?hints:checks).push("open steps, reconcile stale plan entries or complete unfinished work respecting explicit prerequisites");
   if (!open.length && !s.reviewer && !active) {
     if (checks.length) return {gap:checks.join("; ")};
     if (outstandingOutcome(text)) return {gap:"partial implementation reported: verify the outstanding requirement before finalizing"};
@@ -5388,8 +5399,13 @@ function allowLedgerRetry(source,decision) {
   if (!decision?.gap) return false;
   if (decision.gap.startsWith("report evidence:")) return allowReview(source,["report evidence:"],"");
   const ledger=ledgers.get(source),s=ledger.state;
-  if (s.missing || (s.nudges??s.attempts)>=ledgerRetryLimit(s)) return false;
-  s.nudges=(s.nudges??s.attempts)+1;
+  if (s.missing) return false;
+  if ((s.nudges??s.attempts)>=ledgerRetryLimit(s)) {
+    if (!decision.gap.startsWith("ledger open:") || !s.progressCredit) return false;
+    s.progressCredit=false;
+    diag("LEDGER extended after checked implementation change");
+  }
+  s.nudges=Math.min(ledgerRetryLimit(s),(s.nudges??s.attempts)+1);
   s.attempts++;
   ledger.dirty=true;
   ledger.save();
@@ -7156,6 +7172,7 @@ class SseTranslator {
       if (this.blockedReviewedReads.get(key)?.duplicate && evt.type.startsWith("response.function_call_arguments.")) return [];
     }
 
+    if (nativeSpawn(evt.item)) rewriteResponseObject(evt,this.maps);
     let syntheticFunctionAdded = null;
     const orphanFunctionDone = evt.type === "response.output_item.done" && evt.item?.type === "function_call";
     if (evt.type === "response.function_call_arguments.delta" ||
@@ -7173,6 +7190,7 @@ class SseTranslator {
             call_id: evt.call_id || item?.call_id || id,
             type: "function_call",
             name: name || "unknown_tool",
+            ...(nativeSpawn(item) && item.namespace ? {namespace:item.namespace} : {}),
             arguments: ""
           }
         });
@@ -7199,7 +7217,7 @@ class SseTranslator {
     {
       const key = evt.item_id || evt.item?.id || evt.item?.call_id || evt.call_id;
       const isShellCall = evt.item?.type === "function_call" && /(?:^|__)(?:exec_command|shell_command|shell)$/i.test(evt.item.name || "");
-      if (key && isShellCall && evt.type === "response.output_item.added") {
+      if (key && (isShellCall || nativeSpawn(evt.item)) && evt.type === "response.output_item.added") {
         this.reviewedReadItems.set(key, { args: evt.item.arguments || "", events: [this.event(evt)] });
         return [];
       }
@@ -7210,9 +7228,18 @@ class SseTranslator {
         read.events.push(this.event(evt));
         return [];
       }
-      if (evt.type === "response.output_item.done" && (read || isShellCall)) {
+      if (evt.type === "response.output_item.done" && (read || isShellCall || nativeSpawn(evt.item))) {
         this.reviewedReadItems.delete(key);
         const args = evt.item.arguments || read?.args || "";
+        if (nativeSpawn(evt.item)) {
+          if (duplicateReviewer({...evt.item,arguments:args},this.requestMeta.completionSource)) {
+            this.blockedReviewedReads.set(key,{duplicate:true});
+            return [];
+          }
+          evt.item.arguments=args;
+          this.sawToolCall=true;
+          return [...(read?.events || []), ...(syntheticFunctionAdded ? [syntheticFunctionAdded] : []), this.event(evt)];
+        }
         const broadStop = broadProcessStop({ name: evt.item.name, arguments: args });
         if (broadStop || isRepeatedDiffRead(args, this.requestMeta.reviewedDiffs) && this.allowAutoContinue && this.continuationDepth < 2) {
           let cmdPreview = "";

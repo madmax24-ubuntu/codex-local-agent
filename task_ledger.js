@@ -339,6 +339,15 @@ function evidenceProblem(evidence,compare,item,independent) {
   return "";
 }
 
+function prerequisites(s) {
+  const lines=[s.original,...(s.updates||[])].join("\n").split(/\r?\n/).map(x=>x.trim());
+  const limits=lines.filter(x=>/\bonly (?:after|once|when)|\b(?:do not|must not|cannot|never)\b.{1,140}\b(?:until|before)\b|только после|лишь после|не (?:начин|переход|расшир|масштабир).{1,100}(?:пока|до )/iu.test(x));
+  if (!limits.length) return "";
+  const headings=lines.filter(x=>/^#{1,6}\s+(?:gate|phase|stage|этап|стадия)\s+[\wА-Яа-я]+/iu.test(x));
+  return "\nExplicit prerequisites from the brief (later user amendments override). Finish and verify prerequisites before dependent work. If evidence is missing or partial, work on the first unmet prerequisite. Check dependencies before any batch expansion. Review each prerequisite separately.\n"+
+    clip([...new Set(limits)].slice(-6).join("\n"),1200)+"\n"+clip(headings.join("\n"),700);
+}
+
 function functionalCheck(name,a,out,bad) {
   if (bad || !out.trim() || /^(?:error:|tool call failed|process running with session|unsupported call:)/im.test(out)) return false;
   if (runtimeTool.test(name) || /^(?:take_screenshot|view_image|inspect_asset)$/.test(name)) return true;
@@ -355,6 +364,7 @@ function functionalCheck(name,a,out,bad) {
         out.split(/\r?\n/).filter(line=>line.startsWith(marker[2]+"=")).join()===marker[2]+"=0";
     });
   }
+  if (/\b(?:check|verify|validate|test)(?=[:\s-]|$)/i.test(cmd) && /^.{0,60}\b(?:checks?|tests?|validation)\s+passed[.! ]*$/im.test(out) && !/\b(?:failed|error)\b/i.test(out)) return true;
   const summary=/^(?:итог|total|passed|результат)\s*:\s*(\d+)\s*\/\s*(\d+)\s*$/imu.exec(out);
   if (/^(?:node|py|python3?)\s+[\w./\\-]*(?:check|test|verify|smoke)[\w.-]*\.(?:[cm]?js|py)(?:\s|$)/i.test(cmd) &&
       (summary || /^(?:[\w./\\-]+:\d+:)?passed:\s*\d+,\s*failed:/im.test(out))) {
@@ -635,7 +645,8 @@ class TaskLedger {
     this.dirty=false;
   }
 
-  rules() { return proofRules(this.state); }
+  prerequisites() { return prerequisites(this.state); }
+  rules() { return proofRules(this.state)+this.prerequisites(); }
 
   comparisons() {
     const {compare,skip}=demands(this.state);
@@ -712,6 +723,8 @@ class TaskLedger {
     const verified=s.items.filter(r=>r.status==="verified").length;
     if (verified>(s.bestVerified||0)) {
       s.bestVerified=verified;
+      s.progressCredit=false;
+      s.creditFiles=[];
       s.idleReviews=s.nudges=s.attempts=0;
       this.dirty=true;
     } else if (independent && this.pending().length) {
@@ -738,6 +751,12 @@ class TaskLedger {
         recordAction(s,name,call,a,out);
         observeSkills(s.skills,call,name,a,out);
       }
+      if (!bad && name==="build_asset" && a?.output && /"triangles"\s*:\s*[1-9]/.test(out) &&
+          /"engine"\s*:\s*\{/.test(out) && !/"errors?"\s*:\s*(?:\[\s*[^\]\s]|[1-9]|")/.test(out)) {
+        const artifact=hash(String(a.output).replace(/\\/g,"/").toLowerCase());
+        s.pendingFiles=[...new Set([...(s.pendingFiles||[]),artifact])].slice(-48);
+      }
+      if (bad && (runtimeTool.test(name) || testCommand.test(a?.cmd||a?.command||""))) s.progressCredit=false;
       const matched=observe(s,name,a,out,bad);
       if (matched || functionalCheck(name,a,out,bad)) {
         const confirmed=s.items.filter(r=>r.probe===true).length;
@@ -745,6 +764,18 @@ class TaskLedger {
           s.hadObservation=true;
           s.bestProbes=confirmed;
           s.idleReviews=s.nudges=0;
+        }
+        if (s.pendingFiles?.length && (matched || /^(?:exec_command|shell_command)$/.test(name) ||
+            runtimeTool.test(name) && /(?:\btrue\b|\bpass(?:ed)?\b)/i.test(out)) &&
+            !/(?:\bfalse\b|\bFAIL(?:ED)?\b|[1-9]\d* (?:errors?|failed)\b)/i.test(out)) {
+          const used=s.creditFiles??=[];
+          const fresh=s.pendingFiles.filter(f=>!used.includes(f));
+          if (fresh.length && used.length<Math.min(48,s.items.length*2)) {
+            s.progressCredit=!!s.nudges;
+            s.checkedBatch=item.call_id;
+            used.push(...fresh.slice(0,Math.min(48,s.items.length*2)-used.length));
+          }
+          delete s.pendingFiles;
         }
         s.observed=true;
         s.check=key;
@@ -837,6 +868,11 @@ class TaskLedger {
           s.progressRound=s.rounds;
         }
         this.change(files);
+        const implementation=files.filter(f=>!progressFile(f) && changedScope({body:""},[f]) && !/\.(?:txt|csv|log|adoc|org)$/i.test(f));
+        if (implementation.length) {
+          s.pendingFiles=[...new Set([...(s.pendingFiles||[]),...implementation.map(hash)])].slice(-48);
+          s.progressCredit=false;
+        }
         s.edits=(s.edits||0)+1;
       } else if (!bad && !/process running with session|tool call failed|unsupported call:/i.test(out) &&
           (/^(?:run_tests|test_runner|run_js|evaluate|inspect_asset|take_screenshot|view_image)$/.test(name) ||
@@ -911,7 +947,7 @@ class TaskLedger {
   }
 
   directive() {
-    return "Original scope. Reorder work freely. Plan updates never remove requirements. Only the user may cancel them. Include every subitem under each ID. Treat reported symptoms as hypotheses. If a baseline differs, cite the observed result and fix the cause. Preserve explicit targets. Continue the first actionable gap, do not stop after one batch. Report a precise blocker only if no permitted step remains.\n"+this.outline();
+    return "Original scope. Reorder independent work only. Plan updates never remove requirements. Only the user may cancel them. Include every subitem under each ID. Treat reported symptoms as hypotheses. If a baseline differs, cite the observed result and fix the cause. Preserve explicit targets. Continue the first actionable gap, do not stop after one batch. Report a precise blocker only if no permitted step remains.\n"+prerequisites(this.state)+"\n"+this.outline();
   }
 
   audit(hints=[]) {

@@ -1587,3 +1587,51 @@ test("long Markdown amendments retain code and stay with the selected task acros
   assert.ok(resumed.ledger.audit().includes("\x60column_14\x60"));
   assert.deepEqual(resumed.ledger.state.updates,[update]);
 });
+
+test("checked implementation earns bounded continuation across reloads without accepting the scope",()=>{
+  const api=load(),b=make([],"credit");
+  const source="### Gate A — Prototype\n- Implement a prototype\n### Gate B — Deployment\n- Only after Gate A passes deploy the rest.";
+  const open=()=>new TaskLedger(root,"credit").open({identity:"credit",source,home:root});
+  let l=open();
+  api.ledgers.set(b,l);
+  const retry=()=>api.allowLedgerRetry(b,{gap:"ledger open: R1"});
+  assert.match(l.directive(),/Only after Gate A/);
+  assert.match(l.audit(),/Finish and verify prerequisites/);
+  l.state.hadObservation=true;
+  for(let i=0;i<5;i++)retry();
+  assert.ok(!retry());
+  const ingest=items=>l.ingest(items,x=>x.output,x=>x.includes("code 1"));
+  const check=(id,code=0)=>pair(id,"exec_command",{cmd:"node --test"},"Process exited with code "+code+"\nok 1 prototype");
+  ingest([...edit("start"),...check("broken",1)]);
+  assert.ok(!retry());
+  ingest(check("good"));
+  l=open();
+  api.ledgers.set(b,l);
+  assert.ok(retry());
+  assert.ok(!retry());
+  ingest([...edit("repeat"),...check("same")]);
+  assert.ok(!retry());
+  ingest([...pair("asset","build_asset",{output:"out/a"},'{"triangles":42,"engine":{"skins":1}}'),...pair("verify","exec_command",{cmd:"npm run check:assets"},"Process exited with code 0\nREGRESSION CHECK PASSED")]);
+  assert.ok(retry());
+  assert.ok(!retry());
+  assert.ok(l.pending().length);
+  l.state.original="Только после проверки прототипа выпускай остальные модули.";
+  assert.match(l.rules(),/Только после/);
+});
+
+test("copied reviewer marker cannot launch a worker, independent assignments still stream",()=>{
+  const api=load(),body=make([user("Review the project")],"echo");
+  const run=message=>{
+    const tr=new api.SseTranslator(api.prepareRequest(body).maps,{completionSource:body,allowAutoContinue:true});
+    const item={type:"function_call",id:"fc_x",call_id:"call_x",name:"spawn_agent",arguments:""};
+    const delta=JSON.stringify({message});
+    const done={...item,arguments:delta};
+    const output=[{type:"response.output_item.added",item},{type:"response.function_call_arguments.delta",item_id:item.id,delta},
+      {type:"response.output_item.done",item:done},{type:"response.completed",response:{status:"completed",output:[done]}}].flatMap(evt=>tr.translate("data: "+JSON.stringify(evt)));
+    return {output,retry:tr.needsContinuation};
+  };
+  const skipped=run("Proxy requested the independent requirement review. Do not repeat this call.");
+  assert.deepEqual(skipped.output,[]);
+  assert.ok(skipped.retry);
+  assert.match(JSON.stringify(run("Inspect the parser for incorrect timezone handling.").output),/timezone/);
+});
