@@ -1635,3 +1635,56 @@ test("copied reviewer marker cannot launch a worker, independent assignments sti
   assert.ok(skipped.retry);
   assert.match(JSON.stringify(run("Inspect the parser for incorrect timezone handling.").output),/timezone/);
 });
+
+test("large reviews use complete isolated snapshots and reject unconfirmed success",()=>{
+  const text="1. Implement parser\n"+"word ".repeat(11000)+"last-sentinel\n2. Check export";
+  const spec={identity:"snapshot",source:text,updates:["Also check unicode inputs."]};
+  const open=id=>new TaskLedger(root,id).open(spec);
+  const a=open("large-a"),b=open("large-b");
+  const file=message=>message.match(/\nReview snapshot: (.+)\n/)[1];
+  a.state.items[0].evidence="missing parser";
+  a.state.actions=["tested edge cases"];
+  const m=a.reviewMessage();
+  assert.ok(m.length<2000);
+  assert.notEqual(file(m),file(b.reviewMessage()));
+  const saved=fs.readFileSync(file(m),"utf8");
+  for (const str of ["last-sentinel","Also check unicode","missing parser","tested edge cases"]) assert.ok(saved.includes(str));
+  assert.equal(m,a.reviewMessage());
+  a.state.items[0].evidence="another gap";
+  assert.notEqual(file(m),file(a.reviewMessage()));
+  assert.equal(fs.readFileSync(file(m),"utf8"),saved);
+  const result=(l,message,token)=>{
+    const calls=[...pair("call_ledger_test","spawn_agent",{message},{agent_id:"helper"}),
+      ...pair("close","close_agent",{target:"helper"},{previous_status:{completed:"R1 PASS parser.js returns 9 rows "+token+"\nR2 OPEN export test missing"}})];
+    l.ingest(calls,x=>x.output,()=>false);
+  };
+  result(a,m,"");
+  assert.equal(a.state.items[0].status,"open");
+  const msg=b.reviewMessage();
+  const receipt=fs.readFileSync(file(msg),"utf8").match(/END REVIEW (\w+)/)[1];
+  assert.ok(!msg.includes(receipt));
+  result(b,msg,receipt);
+  assert.equal(b.state.items[0].status,"verified");
+  const c=open("large-c");
+  const corrupted=file(c.reviewMessage());
+  fs.writeFileSync(corrupted,"corrupt");
+  assert.throws(()=>c.reviewMessage(),/Invalid review snapshot/);
+});
+
+test("oversized original task dispatches a short native review with the full tail",()=>{
+  const api=load();
+  const input=[user("Implement changes\n1. Add export\n2. Add import\n3. Verify errors\n"+"details ".repeat(6500)+"final-sentinel"),...edit("start")];
+  const {call}=send(api,make(input,"large-dispatch"));
+  assert.equal(call.name,"spawn_agent");
+  const message=JSON.parse(call.arguments).message;
+  assert.ok(message.length<2000);
+  assert.match(fs.readFileSync(message.match(/\nReview snapshot: (.+)\n/)[1],"utf8"),/final-sentinel/);
+});
+
+test("long reference rows inside an ordered requirement stay with their section",()=>{
+  const source="1. Check import.\n"+Array.from({length:850},(_,i)=>"Reference row "+i+" | archived sample.").join("\n")+"\n2. Check export.";
+  const l=new TaskLedger(root,"reference-rows").open({identity:"reference",source});
+  assert.equal(l.state.items.length,2);
+  assert.match(l.state.items[0].body,/Reference row 849/);
+  assert.equal(l.state.items[1].body,"2. Check export.");
+});

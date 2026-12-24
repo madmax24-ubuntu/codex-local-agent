@@ -5370,7 +5370,14 @@ function ledgerDecision(source,text,maps) {
       !proof.some(p=>p.startsWith("running-")) &&
       ((s.idleReviews||0)<limit || retryAfterFix)) {
     const fields=maps.functionByName.get(spawn)?.parameters;
-    const message=ledger.audit(hints);
+    let message;
+    try { message=ledger.reviewMessage(hints); }
+    catch (error) {
+      diag("LEDGER review snapshot unavailable "+(error.code||"invalid"));
+      const inline=ledger.audit(hints,true);
+      if (inline.length>48000) return {gap:"ledger open: independent review snapshot unavailable. Verify locally against the original requirements and disclose the missing independent verdict."};
+      message=inline;
+    }
     if (fields?.properties?.message && !(fields.required||[]).some(x=>x!=="message") && message.length<=48000) {
       const id=crypto.randomBytes(10).toString("hex");
       diag("LEDGER requesting independent review revision="+s.revision);
