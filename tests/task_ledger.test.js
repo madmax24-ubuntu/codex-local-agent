@@ -21,7 +21,7 @@ function load() {
   instance.filename=filename;
   instance.paths=Module._nodeModulePaths(path.dirname(filename));
   instance._compile(source.slice(0,source.lastIndexOf('if (process.argv.includes("--selftest"))'))+
-    "module.exports={draftIssue,nativeReviewWait,boundedAssignment,rememberRetry,retryWireBody,captureTurnSuffixes,taskAdvice,duplicateReviewer,recentProgressEvidence,allowLedgerRetry,deliveryReport,saveCheckpoint,updateCheckpointSummary,ledgerWait,sendLedgerWait,completionProof,ledgers,trackRequirements,ledgerPolicy,ledgerDecision,prepareRequest,SseTranslator,buildCompactionContinuity,buildCompactionRecoverySummary}",filename);
+    "module.exports={deliveryGate,draftIssue,nativeReviewWait,boundedAssignment,rememberRetry,retryWireBody,captureTurnSuffixes,taskAdvice,duplicateReviewer,recentProgressEvidence,allowLedgerRetry,deliveryReport,saveCheckpoint,updateCheckpointSummary,ledgerWait,sendLedgerWait,completionProof,ledgers,trackRequirements,ledgerPolicy,ledgerDecision,prepareRequest,SseTranslator,buildCompactionContinuity,buildCompactionRecoverySummary}",filename);
   return instance.exports;
 }
 const file=path.join(root,"attachments","test-id","pasted-text.txt");
@@ -1687,4 +1687,82 @@ test("long reference rows inside an ordered requirement stay with their section"
   assert.equal(l.state.items.length,2);
   assert.match(l.state.items[0].body,/Reference row 849/);
   assert.equal(l.state.items[1].body,"2. Check export.");
+});
+
+test("technical blocker gets one diagnostic pass while decisions and permissions stop",()=>{
+  const api=load();
+  const fail=pair("broken","exec_command",{cmd:"tool --bad"},"Process exited with code 1\nUnrecognized command: --bad");
+  const request="Почини обработчик экспорта";
+  const run=(task,text,id)=>send(api,make([user(task),...fail],id),text).tr;
+  const claim="Точный блокер: вызов не поддерживается. Все разрешённые шаги исчерпаны.";
+  const first=run(request,claim,"recover");
+  assert.equal(first.continuationReason,"delivery-review");
+  assert.match(first.deliveryGaps.join(" "),/--help/);
+  assert.ok(!run(request,claim,"recover").needsContinuation);
+  for(const [i,t] of ["Блокер: нет доступа к серверу","Блокер: нужен API key","Блокер: требуется решение. Какой формат выбрать?","Blocked by permission denied."].entries())
+    assert.ok(!run(request,t,"stop"+i).needsContinuation);
+  assert.ok(!run("Проверь, ничего не меняй",claim,"read-only").needsContinuation);
+  assert.ok(!run("Fix export but stop on the first failure",claim,"first").needsContinuation);
+  assert.ok(run("Fix API export","Blocked by a CLI failure.","other").needsContinuation);
+});
+
+test("tool help follows the failed step and does not change the existing prompt prefix",()=>{
+  const api=load();
+  const input=[user("Fix server startup"),...pair("start","launch_service",{},"Error executing tool launch_service: launch_failed")];
+  const prep=xs=>api.prepareRequest(make(xs,"service")).body.input;
+  const first=prep(input);
+  assert.match(JSON.stringify(first),/configured launcher/);
+  const next=prep([...input,...pair("check","exec_command",{cmd:"run"},"ModuleNotFoundError: No module named xyz")]);
+  assert.deepEqual(next.slice(0,first.length),first);
+  assert.match(JSON.stringify(next.at(-1)),/module paths/);
+});
+
+test("authorized independent reviewer checks a technical limitation against the original scope",()=>{
+  const api=load();
+  const input=[user("Implement the changes\n1. Add export\n2. Add import\n3. Verify errors"),...edit("start"),
+    ...pair("check","exec_command",{cmd:"test"},"Unrecognized option: --bad")];
+  const {call}=send(api,make(input,"block-review"),"Blocked by the installed version.");
+  assert.equal(call.name,"spawn_agent");
+  assert.match(JSON.parse(call.arguments).message,/Independently verify the claimed technical limitation/);
+});
+
+test("review sees native exit codes and flags without leaking argument values",()=>{
+  const ledger=new TaskLedger(root,"native-exit").open({identity:"native",source:"1. Try command\n2. Check result"});
+  const run=(flag,exit)=>pair(flag,"exec_command",{cmd:'python tool.py '+flag+'; echo "EXIT:$LASTEXITCODE"'},"Process exited with code 0\nOutput:\nEXIT:"+exit);
+  ledger.ingest(pair("initial","exec_command",{cmd:"python tool.py --initial"},"Process exited with code 1\nOutput:\nBad argument"),x=>x.output,()=>true);
+  assert.match(ledger.state.actions[0],/--initial attempted exit=1/);
+  ledger.ingest([...run("--old",2),...run("--new",0),...run("--token=SECRET",1)],x=>x.output,()=>false);
+  const trace=ledger.state.actions.join("\n");
+  assert.match(trace,/tool.py --old reported exit=2/);
+  assert.match(trace,/tool.py --new reported exit=0/);
+  assert.doesNotMatch(trace,/SECRET|--old reported exit=0/);
+});
+
+test("a missed historical first action alone cannot be repaired by replaying the check",()=>{
+  const api=load(),b=make([user("First run export. Verify result."),...pair("check","exec_command",{cmd:"npm test"},"Process exited with code 0\nOutput:\n5 passed")],"order");
+  const items=[{body:"First run export",status:"open",by:"reviewer",evidence:"Parent history shows another command was first, not export."}];
+  const l=new TaskLedger(root,"order").open({identity:"first",source:"First run export. Verify result."});
+  l.state.items=items;
+  api.ledgers.set(b,l);
+  const check=()=>api.deliveryGate(b,"Completed checks.",{gap:"ledger open: R1"},tools,0,true);
+  assert.deepEqual(check().gaps,["missed first action"]);
+  items.push({body:"Fix the parser",status:"open",by:"reviewer",evidence:"missing parser"});
+  assert.ok(check().reviewDelivery);
+});
+
+test("unsupported missing tool claims trigger bounded discovery even before any call",()=>{
+  const api=load();
+  for(const [i,msg] of ["Нет инструментов, поэтому пропускаю.","PARTIAL. Нужен инструмент для обработки — в этой среде их нет.","Skipped because the required plugin is not installed."].entries()){
+    const b=make([user("Реализуй экспорт")],"absent"+i);
+    b.client_metadata={thread_id:"missing"+i,turn_id:"t"};
+    const run=()=>api.deliveryGate(b,msg,null,tools,0,true);
+    assert.ok(run().reviewDelivery);
+    assert.match(run().gaps.join(" "),/Capability check/);
+    assert.ok(!run().reviewDelivery);
+  }
+  const continuation=make([user("**PARTIAL**: экспорт не сделан. Разберись с этим")],"partial");
+  continuation.client_metadata={thread_id:"partial",turn_id:"resume"};
+  assert.ok(api.deliveryGate(continuation,"Нужные средства в этой среде отсутствуют. Нет инструментов.",null,tools,0,true).reviewDelivery);
+  const b=make([user("Ничего не меняй, только отчёт")],"report");
+  assert.ok(!api.deliveryGate(b,"Нет инструментов.",null,tools,0,true).reviewDelivery);
 });

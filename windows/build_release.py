@@ -8,7 +8,7 @@ import zipfile
 def build(destination):
     root = Path(__file__).resolve().parents[1]
     destination.mkdir(parents=True, exist_ok=True)
-    name = "codex-local-agent-v3.3.0"
+    name = "codex-local-agent-v4.0.0"
     archive = destination / (name + ".zip")
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
     subprocess.run(["git", "archive", "--format=zip", "--prefix=" + name + "/", "-o", archive, revision],

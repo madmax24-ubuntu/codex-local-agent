@@ -8,7 +8,7 @@
 
 ## Windows x64 · One-click setup
 
-**[Download Install-Windows.cmd](https://github.com/madmax24-ubuntu/codex-local-agent/releases/download/v3.3.0/Install-Windows.cmd)** · [Portable ZIP](https://github.com/madmax24-ubuntu/codex-local-agent/releases/download/v3.3.0/codex-local-agent-v3.3.0.zip)
+**[Download Install-Windows.cmd](https://github.com/madmax24-ubuntu/codex-local-agent/releases/download/v4.0.0/Install-Windows.cmd)** · [Portable ZIP](https://github.com/madmax24-ubuntu/codex-local-agent/releases/download/v4.0.0/codex-local-agent-v4.0.0.zip)
 
 Start your inference server and double-click the downloaded installer. It checks the archive's SHA-256, installs under `%LOCALAPPDATA%\CodexLocalAgent`, opens VS Code and adds a desktop shortcut. The default server is `http://127.0.0.1:8080`. If it is unavailable, enter the URL of your trusted server. Choose a model if prompted. Open your project folder in the new window and select Codex.
 
@@ -19,6 +19,12 @@ The launcher creates a separate `portable/codex-home` with `config.toml`, model 
 For a custom location extract the **Portable ZIP** into a short writable path outside Temp and run `Start-Windows.cmd`. Reuse it to launch without overwriting your profile. Run `Start-Windows.cmd --check` to validate the installation without opening the editor. To switch servers, close this editor and run `Start-Windows.cmd --configure` from its folder. It backs up generated files before rebuilding them and keeps your instructions. The manual setup below remains available.
 
 Portable refreshes the model label from the server on launch, keeping the model ID and session history intact. Set `CLA_DISPLAY_NAME` to pin a label or use `--display-name` with install.py. Run `Start-Windows.cmd --configure` to reset a pinned label after clearing the variable or to change the model ID or context.
+
+## What's new in 4.0.0
+
+- The agent suggests targeted diagnostics for tool failures and checks technical blockers before ending a task.
+- Reviewers receive isolated snapshots for large briefs. The task ledger distinguishes attempted commands from successful checks.
+- Live Preview shows preview.png in VS Code after a background Blender build.
 
 ## What's new in 3.3.0
 
@@ -33,7 +39,7 @@ Tested with Muse Glimmer 1.5 on Strata and Codex CLI 0.177.1. The Windows packag
 
 - **Live Preview and Live Mode (`auto` / `live` / `background`).** Visual work opens side-by-side inside VS Code via the bundled `codex-local-agent.live-preview` extension (`simpleBrowser.api.open` for loopback dev servers with HMR and standalone HTML, `vscode.open` for workspace images/renders). Existing preview tabs are reused across updates and restarts without stealing focus or spending model tokens.
 - **Visible isolated Playwright.** When `live_preview` mode is `auto` or `live`, `mcp_supervisor.js` removes `--headless` for isolated Playwright sessions so you can watch navigation, clicks, and form checks live. In `background` mode Playwright stays headless. Restart Portable VS Code after changing modes.
-- **Blender scene viewer (`live` mode).** With `CODEX_PREVIEW_BLENDER` pointing to your Blender executable, generated workspace `.blend` files open in a single reusable Blender window and reload safely via `preview_scene.py` after each build (skipping reload if the user edited or switched scenes).
+- **Blender.** Opening the scene viewer requires an explicit request.
 - **Mode switcher and safety.** Switch modes with `node set_context_size.js --preview auto|live|background` (or menu option `[7]` in `set_context_size.js`). Only credential-free loopback URLs and workspace `.html`, image, and `.blend` files are accepted; backend builds, tests, indexing, and subagents remain in the background.
 
 ## What's new in 3.1
@@ -69,7 +75,7 @@ Suppose you ask the agent to fix a freeze, then add “keep the current UI and d
 
 | Capability | How it helps |
 | --- | --- |
-| **Live Preview** | Opens running loopback sites (with HMR), standalone HTML, and workspace renders side-by-side in VS Code (`auto`/`live`/`background`), shows isolated Playwright runs visibly outside `background`, and updates a single Blender viewer window in `live` mode. |
+| **Live Preview** | Opens running loopback sites (with HMR), standalone HTML, and workspace renders side-by-side in VS Code (`auto`/`live`/`background`), shows isolated Playwright runs visibly outside `background`, and shows Blender renders in VS Code. |
 | **Task guidance** | Recognizes common English and Russian requests, follow-ups, and some typos. It preserves your text and adds short hints locally, with no extra model call. |
 | **Planning and verification** | Tracks brief requirements (`R1..Rn`), domain quality evidence (visual, audio, motion, performance), required MCP tools, and test/build/commit proofs. Prevents premature completion when implementations or checks are missing. |
 | **Technical lesson learning** | Classifies tool, patch, schema, build, and test failures (`technical_lessons.js`), injects pre-retry diagnostics (`[CHECK DIAGNOSTIC]`), and records verified fixes and relapses in `technical-lessons.json` with 90-day retention and 30-day decay. |

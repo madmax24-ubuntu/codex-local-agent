@@ -34,15 +34,17 @@ function check(root,target){
 }
 const channel=(home,root)=>path.join(home,".live-preview",crypto.createHash("sha256").update(process.platform==="win32"?root.toLowerCase():root).digest("hex").slice(0,24));
 function tool(home=__dirname){
-  return {name:"live_preview",description:"Display mode "+mode(home)+". For visual work show a running localhost page early or a project image/render in VS Code. Reuse the project development server with hot reload. Live mode can show your generated .blend in a dedicated Blender viewer. Do not use for backend-only work. Opening is not validation. Provide the exact absolute VS Code workspace root.",inputSchema:{type:"object",properties:{root:{type:"string"},target:{type:"string",description:"http(s) loopback URL or absolute workspace image, HTML or generated .blend path"}},required:["root","target"],additionalProperties:false}};
+  return {name:"live_preview",description:"Display mode "+mode(home)+". For visual work show a running localhost page early or a project image/render in VS Code. Reuse the project development server with hot reload. Show preview.png for Blender output. Open .blend only on explicit user request. Do not use for backend-only work. Opening is not validation. Provide the exact absolute VS Code workspace root.",inputSchema:{type:"object",properties:{interactive:{type:"boolean",description:"Only true when the user explicitly requests the Blender editor"},root:{type:"string"},target:{type:"string",description:"http(s) loopback URL or absolute workspace image, HTML or generated .blend path"}},required:["root","target"],additionalProperties:false}};
 }
 async function show(args,home=__dirname){
   const reply=(text,isError=false)=>({content:[{type:"text",text}],isError});
   if(mode(home)==="background")return reply("Background mode. Keep work headless.");
   let request,ack;
   try{
-    const root=rootOf(args?.root),target=check(root,args.target);
+    const root=rootOf(args?.root);
+    let target=check(root,args.target);
     if(/\.blend$/i.test(target)&&path.isAbsolute(target)&&mode(home)!=="live")throw Error("Use a preview image outside Live mode");
+    if (/\.blend$/i.test(target) && args.interactive!==true) target=check(root,path.join(path.dirname(target),"preview.png"));
     const dir=channel(home,root),id=crypto.randomUUID();
     if(!fs.existsSync(dir))throw Error("Open this trusted folder in Portable VS Code with Live Preview enabled. Continue testing independently.");
     request=path.join(dir,id+".json");
@@ -119,10 +121,8 @@ function automaticPreview(home,log,open=show){
         if(data?.directory!==args.output||data.success===false||data.error||data.ok===false||!path.isAbsolute(args.output)||/^[\\/]{2}/.test(args.output))continue;
         const relative=path.relative(root,args.output);
         if(path.isAbsolute(relative)||relative.split(path.sep)[0]==="..")continue;
-        for(const leaf of ["preview.png","asset.blend"]){
-          const file=path.join(args.output,leaf);
-          if(fs.existsSync(file)&&!fs.lstatSync(file).isSymbolicLink()&&(leaf!=="asset.blend"||name!=="validate_glb"))add(file);
-        }
+        const file=path.join(args.output,"preview.png");
+        if(fs.existsSync(file)&&!fs.lstatSync(file).isSymbolicLink())add(file);
       }else if(/threejs|playwright|comfy/i.test(ns)&&/screenshot|generate_image|render_image/.test(name)){
         add(text.match(/(?:Saved to|Output file):\s*([^\r\n]+?\.(?:png|webp|jpe?g))\s*$/im)?.[1]);
       }

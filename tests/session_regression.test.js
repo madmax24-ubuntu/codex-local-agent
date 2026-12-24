@@ -30,5 +30,5 @@ test("live preview opens local outputs once and respects background and errors",
   await emit(scene(false));
   assert.equal(opened.length,1);
   await emit(scene(true));
-  assert.deepEqual(opened.slice(1).map(x=>path.basename(x)),["preview.png","asset.blend"]);
+  assert.deepEqual(opened.slice(1).map(x=>path.basename(x)),["preview.png"]);
 });

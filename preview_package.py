@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 import zipfile
 
-VERSION = "3.3.0"
+VERSION = "4.0.0"
 ID = "codex-local-agent.live-preview"
 
 def build_preview(directory, source=None):
