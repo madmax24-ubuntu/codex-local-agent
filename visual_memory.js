@@ -37,8 +37,7 @@ function visualMemory(root, log = () => {}) {
   function usage(body,cached){
     const state=pending.get(body);
     if(!state||cached!==0||!state.hot.size)return;
-    log("VISION_MEMORY cache_miss released="+state.hot.size);
-    state.hot.clear();
+    log("VISION_MEMORY cache_miss preserved="+state.hot.size);
     pending.delete(body);
   }
   let latest;

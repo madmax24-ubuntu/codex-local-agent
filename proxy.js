@@ -4315,7 +4315,7 @@ function prepareRequest(original) {
   bridgeVisionToolOutputs(body, isCompaction);
   retireHistoricalFrames(body);
   const postCompactToolPruning = prunePostCompactionToolOutputs(body, undefined, undefined,
-    isCompaction ? "" : requestCacheKey(original));
+    requestCacheKey(original));
   rewriteTools(body, maps);
   const historyLength=body.input?.length;
   if (!isCompaction && Array.isArray(original.input) && Array.isArray(body.tools)) {
@@ -5662,7 +5662,10 @@ function applyDeliveryPolicy(body, maps, scope, registered=false, source=body) {
     const stall=adaptive.progress(scope.turn,progressApi);
     if (!stall) {
       const batchCheck=adaptive.batchProgress(scope.turn,progressApi);
-      if (batchCheck) taskAdvice(body,batchCheck);
+      if (batchCheck) {
+        taskAdvice(body,batchCheck);
+        stalledWork.set(body,{role:"diagnosis",reason:batchCheck,tools:[]});
+      }
     }
     if (stall) {
       stalledWork.set(body,stall);

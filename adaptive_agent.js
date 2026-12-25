@@ -80,8 +80,10 @@ function batchProgress(turn,api) {
     const output=api.toolOutputText(item).slice(0,1200);
     state.failed ||= api.failedCheck(output.split(/^Output:/m)[0]) ||
       /(?:\b(?:EXCEPTION_ACCESS_VIOLATION|MCP error|tool call failed)\b|"isError"\s*:\s*true|"ok"\s*:\s*false)/i.test(output);
-    if (item===turn.at(-1) && state.count>=4 && state.variants.size>=3 && (state.failed || unresolved))
-      return "Before expanding this production run, check one representative output against the user's still-open acceptance criterion on the actual delivery path. A successful export or changed artifact alone does not establish that the criterion passed. If it passes, reuse that evidence and continue the batch. If it fails, stop repeating this method, test a different hypothesis or consult authoritative documentation. Retest any older blocker against current evidence. Ask the user only if the remaining alternatives require changing a requirement.";
+    if (item===turn.at(-1) && state.count>=4 && state.variants.size>=3 && (state.failed || unresolved)) {
+      const stage=Math.floor(state.count/4);
+      return "Production recovery checkpoint "+stage+". Check one representative output against the user's still-open acceptance criterion on the actual delivery path before repeating or expanding this method. A successful export or changed artifact alone does not establish that the criterion passed. If it passes, reuse the evidence and continue the batch. Otherwise test a different causal hypothesis, inspect the installed tool's capabilities and authoritative documentation, or use another available interface. Diagnose input dispatch, process or desktop ownership and target state when an operation reports success but has no effect. Verify the effect before another attempt. Repeating the same ineffective interaction or increasing cosmetic changes does not fix a failed requirement. Retest older blockers against current evidence. If alternatives require changing a requirement, ask a focused question and preserve completed work.";
+    }
     attempts.set(family,state);
   }
 }
