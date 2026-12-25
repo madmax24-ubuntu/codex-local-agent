@@ -91,3 +91,18 @@ test("no labels from private reasoning, unrelated turns or preceding screenshots
   const secret=run(a,[{role:"assistant",content:"password=secret123"},...shot("z"),done]);
   assert.doesNotMatch(secret[2].output[1].text,/secret123/);
 });
+
+test("eighteen warm images survive a cold upstream reply until compaction",t=>{
+  const a=archive(setup(t));
+  const prefix=[];
+  for(let i=0;i<18;i++){
+    const body={input:structuredClone([...prefix,...shot("frame"+i)])};
+    a.prepare(body,"one",false,String,x=>x.content==="summary");
+    a.usage(body,i===17?0:100);
+    prefix.push(...shot("frame"+i),done);
+  }
+  const warm=run(a,prefix);
+  assert.equal(warm.filter(x=>Array.isArray(x.output)&&x.output.some(b=>b.image_url===png)).length,18);
+  assert.deepEqual(run(a,[...prefix,user]).slice(0,prefix.length),warm);
+  assert.ok(!JSON.stringify(run(a,prefix,"one",true)).includes(png));
+});
