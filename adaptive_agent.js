@@ -43,6 +43,49 @@ function summaryBudget(c,ledger,cap,context,estimate,evidenceChars=0) {
   return Math.min(cap,room,Math.ceil((1536+weight)/256)*256);
 }
 
+function batchProgress(turn,api) {
+  const production=/^(?:build|generat(?:e|ion)|export|render|convert|migrate|process|transform|import|synthesize|train)(?:[_-]|$)/i;
+  const calls=new Map(), attempts=new Map();
+  let unresolved=false;
+  for (const item of turn.slice(-96)) {
+    if (item?.type==="message" && item.role==="assistant") {
+      const text=Array.isArray(item.content)?item.content.map(part=>part?.text||"").join(" "):String(item.content||"");
+      if (/(?:\bPARTIAL\b|still (?:open|blocked|unverified)|remains (?:open|blocked|unverified)|не (?:закрыт|подтвержд|соответств|выполнен)|(?:ещ[её]|по-прежнему) (?:нужн|открыт|пада))/iu.test(text)) unresolved=true;
+      continue;
+    }
+    if (item?.type==="function_call" && item.call_id) {
+      calls.set(item.call_id,item);
+      continue;
+    }
+    if (item?.type!=="function_call_output") continue;
+    const call=calls.get(item.call_id);
+    if (!call) continue;
+    const name=String(call.name).split("__").at(-1);
+    let operation=production.test(name)?name:"";
+    if (/^(?:exec_command|shell_command)$/.test(name)) {
+      let cmd;
+      try {
+        const args=JSON.parse(call.arguments);
+        cmd=args?.cmd || args?.command;
+      } catch {}
+      const script=typeof cmd==="string" && cmd.match(/^(?:node|py|python3?)\s+(?:[\w./\\-]*[/\\])?([\w-]+)\.(?:m?js|py)(?:\s|$)/i);
+      if (script && production.test(script[1])) operation=script[1];
+    }
+    if (!operation) continue;
+    const family=(call.namespace||"")+"/"+operation;
+    const state=attempts.get(family)||{count:0,variants:new Set(),failed:false};
+    state.count++;
+    const args=typeof call.arguments==="string"?call.arguments:JSON.stringify(call.arguments||{});
+    state.variants.add(api.deliveryHash(args));
+    const output=api.toolOutputText(item).slice(0,1200);
+    state.failed ||= api.failedCheck(output.split(/^Output:/m)[0]) ||
+      /(?:\b(?:EXCEPTION_ACCESS_VIOLATION|MCP error|tool call failed)\b|"isError"\s*:\s*true|"ok"\s*:\s*false)/i.test(output);
+    if (item===turn.at(-1) && state.count>=4 && state.variants.size>=3 && (state.failed || unresolved))
+      return "Before expanding this production run, check one representative output against the user's still-open acceptance criterion on the actual delivery path. A successful export or changed artifact alone does not establish that the criterion passed. If it passes, reuse that evidence and continue the batch. If it fails, stop repeating this method, test a different hypothesis or consult authoritative documentation. Retest any older blocker against current evidence. Ask the user only if the remaining alternatives require changing a requirement.";
+    attempts.set(family,state);
+  }
+}
+
 function progress(turn,api) {
   const calls=new Map(),recent=[];
   for (const item of turn.slice(-52)) {
@@ -129,4 +172,4 @@ function semanticCheck(reason) {
     "Use prior experience only as a lead. If there is a specific permitted gap, address it. Otherwise report the verified outcome and any real limitation. Do not repeat valid checks. Ask only for a material decision you cannot infer.";
 }
 
-module.exports={relation,intent,evidenceGap,summaryBudget,progress,uncertainty,semanticCheck,scopedProse};
+module.exports={relation,intent,evidenceGap,summaryBudget,progress,batchProgress,uncertainty,semanticCheck,scopedProse};

@@ -5630,7 +5630,12 @@ function applyDeliveryPolicy(body, maps, scope, registered=false, source=body) {
   if (excludedGit.test(scope.request) || /(?:не используй|не запускай|don't use|do not use)\s+git(?=[\s,.!]|$)/iu.test(scope.request))
     taskAdvice(body,"Git is excluded by the current request. Skip every Git command including status, diff, commit and push. Check the actual files and run only permitted tests. Preserve this restriction when delegating.");
   if (!scope.readOnly && !userPausedTask(body) && scope.turn.length>=6 && scope.turn.at(-1)?.call_id) {
-    const stall=adaptive.progress(scope.turn,{toolOutputText,failedCheck,deliveryHash});
+    const progressApi={toolOutputText,failedCheck,deliveryHash};
+    const stall=adaptive.progress(scope.turn,progressApi);
+    if (!stall) {
+      const batchCheck=adaptive.batchProgress(scope.turn,progressApi);
+      if (batchCheck) taskAdvice(body,batchCheck);
+    }
     if (stall) {
       stalledWork.set(body,stall);
       taskAdvice(body,stall.reason+" Check a relevant skill or authoritative documentation when knowledge is missing. Do not repeat unchanged operations. Continue other permitted work.");

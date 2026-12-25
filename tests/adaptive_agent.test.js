@@ -161,6 +161,22 @@ test("distinguish circular investigation, failed experiments and productive read
   assert.equal(scan([...fail,...pair("ask","request_user_input",{},"yes")]),undefined);
 });
 
+test("sample acceptance guidance is attached once for a risky production batch",()=>{
+  const batch=(name,failed=false)=>Array.from({length:5},(_,i)=>
+    pair("b"+i,name,{output:"variant-"+i},failed&&i===0?'{"ok":false}':'{"ok":true}'));
+  const check=(input,thread)=>JSON.stringify(step(input,thread).p.body.input.at(-1).output);
+  const note=/check one representative output against the user's still-open acceptance criterion/;
+  const failed=batch("mcp__assets__render_scene",true);
+  const task=user(job);
+  assert.doesNotMatch(check([task,...failed.slice(0,3).flat()],"risk"),note);
+  assert.match(check([task,...failed.slice(0,4).flat()],"risk"),note);
+  assert.doesNotMatch(check([task,...failed.flat()],"risk"),note);
+  assert.doesNotMatch(check([task,...batch("mcp__assets__render_scene").flat()],"healthy"),note);
+  const open={type:"message",role:"assistant",content:[{type:"output_text",text:"The requested acceptance criterion remains open."}]};
+  const shell=Array.from({length:4},(_,i)=>run("shell"+i,"python tools/export_assets.py "+i,"Exit code: 0\nOutput:\nSaved"));
+  assert.match(check([task,open,...shell.flat()],"shell-batch"),note);
+});
+
 test("one permitted agent is a task budget, not a per-revision allowance",()=>{
   assert.ok(api.singleAgentLimit("Use only one subagent for review"));
   for (const msg of ["Use one subagent at a time","Use one subagent per module","Use two subagents"]) assert.ok(!api.singleAgentLimit(msg));
