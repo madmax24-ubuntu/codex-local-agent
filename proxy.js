@@ -3479,15 +3479,22 @@ function prunePreCompactionHistory(body) {
   return { foundSummary: true, removed: preservedUserItem ? Math.max(0, removed - 1) : removed };
 }
 
-function prunePostCompactionToolOutputs(body, maxChars = POST_COMPACT_TOOL_OUTPUT_MAX_CHARS, keepRecent = POST_COMPACT_TOOL_OUTPUT_KEEP_RECENT) {
-  if (!body || typeof body !== "object" || !Array.isArray(body.input) || !body.input.some(isCompactionSummaryItem)) {
+const postCompactOutputViews = new Map();
+
+function prunePostCompactionToolOutputs(body, maxChars = POST_COMPACT_TOOL_OUTPUT_MAX_CHARS,
+  keepRecent = POST_COMPACT_TOOL_OUTPUT_KEEP_RECENT, thread = "") {
+  const summary = Array.isArray(body?.input) && body.input.findLast(isCompactionSummaryItem);
+  if (!summary) {
     return { foundSummary: false, truncated: 0, beforeChars: 0, afterChars: 0 };
   }
   const estimatedChars = estimateRequestChars(body);
   const estimatedTokens = Math.ceil(estimatedChars / Math.max(1.1, Math.min(5.0, MODEL_CONTEXT_STATE.charsPerToken || 2.8)));
   const dynamicTrigger = Math.floor(effectiveNCtx() * 0.88);
   const pruneTrigger = SELFTEST_MODE ? 1000 : Math.min(POST_COMPACT_PRUNE_TRIGGER_TOKENS, dynamicTrigger);
-  if (estimatedTokens < pruneTrigger) {
+  const key = thread && !/^(?:default$|model:)/.test(thread)
+    ? deliveryHash(JSON.stringify([thread, messageContentText(summary.content)])) : "";
+  const previous = key && postCompactOutputViews.get(key);
+  if (!previous && estimatedTokens < pruneTrigger) {
     return { foundSummary: true, truncated: 0, beforeChars: 0, afterChars: 0, estimatedTokens, deferred: true };
   }
   const effectiveMaxChars = maxChars || 4000;
@@ -3527,7 +3534,7 @@ function prunePostCompactionToolOutputs(body, maxChars = POST_COMPACT_TOOL_OUTPU
     if (typeof item.output !== "string") continue;
     outputs.push({ index, chars: item.output.length, source: sourceCall(index) });
   }
-  if (!ENABLE_POST_COMPACT_TOOL_PRUNE && !SELFTEST_MODE && estimatedTokens < Math.floor(effectiveNCtx() * 0.90)) {
+  if (!previous && !ENABLE_POST_COMPACT_TOOL_PRUNE && !SELFTEST_MODE && estimatedTokens < Math.floor(effectiveNCtx() * 0.90)) {
     return { foundSummary: true, truncated: 0, beforeChars: 0, afterChars: 0, estimatedTokens, deferred: true, retainedSourceChars: 0, retainedToolChars: 0 };
   }
   const protectedIndexes = new Set(outputs.slice(-keepRecent).map(item => item.index));
@@ -3536,8 +3543,24 @@ function prunePostCompactionToolOutputs(body, maxChars = POST_COMPACT_TOOL_OUTPU
   let truncated = 0;
   const beforeChars = outputs.reduce((sum, entry) => sum + entry.chars, 0);
   let afterChars = 0;
+  let reused = 0;
+  const next = new Map();
   for (const entry of [...outputs].reverse()) {
     const item = body.input[entry.index];
+    const id = item.call_id || item.item_id;
+    const digest = crypto.createHash("sha256").update(item.output).digest("hex");
+    const entryKey = key && id ? JSON.stringify([item.type, id, digest]) : "";
+    const saved = entryKey ? previous?.get(entryKey) : undefined;
+    if (saved !== undefined) {
+      next.set(entryKey, saved);
+      if (saved !== null) {
+        item.output = saved;
+        truncated++;
+      }
+      reused++;
+      afterChars += item.output.length;
+      continue;
+    }
     if (protectedIndexes.has(entry.index)) {
       const maxRecentChars = Math.max(effectiveMaxChars * 4, 24000);
       if (item.output.length > maxRecentChars) {
@@ -3549,6 +3572,7 @@ function prunePostCompactionToolOutputs(body, maxChars = POST_COMPACT_TOOL_OUTPU
         item.output = safeSlice(item.output, 0, head) + marker + tail;
         truncated++;
       }
+      if (entryKey) next.set(entryKey, item.output.length === entry.chars ? null : item.output);
       afterChars += item.output.length;
       continue;
     }
@@ -3565,10 +3589,16 @@ function prunePostCompactionToolOutputs(body, maxChars = POST_COMPACT_TOOL_OUTPU
       item.output = safeSlice(item.output, 0, head) + marker + tail;
       truncated++;
     }
+    if (entryKey) next.set(entryKey, item.output.length === entry.chars ? null : item.output);
     retained[bucket] += item.output.length;
     afterChars += item.output.length;
   }
-  return { foundSummary: true, truncated, beforeChars, afterChars, estimatedTokens, retainedSourceChars: retained.source, retainedToolChars: retained.ordinary };
+  if (key) {
+    postCompactOutputViews.delete(key);
+    postCompactOutputViews.set(key, next);
+    if (postCompactOutputViews.size > 12) postCompactOutputViews.delete(postCompactOutputViews.keys().next().value);
+  }
+  return { foundSummary: true, truncated, beforeChars, afterChars, estimatedTokens, reused, retainedSourceChars: retained.source, retainedToolChars: retained.ordinary };
 }
 
 function appendPostCompactContinuationRule(body, requestMeta) {
@@ -4284,10 +4314,8 @@ function prepareRequest(original) {
   if (!SELFTEST_MODE) visualArchive.prepare(body,requestCacheKey(original),isCompaction,messageContentText,isCompactionSummaryItem);
   bridgeVisionToolOutputs(body, isCompaction);
   retireHistoricalFrames(body);
-  const hasCompactionSummary = Array.isArray(body.input) && body.input.some(isCompactionSummaryItem);
-  const postCompactToolPruning = hasCompactionSummary
-    ? prunePostCompactionToolOutputs(body)
-    : { truncated: 0, beforeChars: 0, afterChars: 0, deferred: true };
+  const postCompactToolPruning = prunePostCompactionToolOutputs(body, undefined, undefined,
+    isCompaction ? "" : requestCacheKey(original));
   rewriteTools(body, maps);
   const historyLength=body.input?.length;
   if (!isCompaction && Array.isArray(original.input) && Array.isArray(body.tools)) {
@@ -7950,7 +7978,7 @@ function createServer() {
               `kept_old=${p.keptOld} removed_old=${p.removed}`
             );
             const t = prepared.postCompactToolPruning;
-            diag(`POST_COMPACT tool_outputs truncated=${t.truncated} before_chars=${t.beforeChars} after_chars=${t.afterChars} estimated_tokens=${t.estimatedTokens || 0} deferred=${t.deferred ? 1 : 0} keep_recent=${POST_COMPACT_TOOL_OUTPUT_KEEP_RECENT} max_chars=${POST_COMPACT_TOOL_OUTPUT_MAX_CHARS}`);
+            diag(`POST_COMPACT tool_outputs truncated=${t.truncated} before_chars=${t.beforeChars} after_chars=${t.afterChars} reused=${t.reused || 0} estimated_tokens=${t.estimatedTokens || 0} deferred=${t.deferred ? 1 : 0} keep_recent=${POST_COMPACT_TOOL_OUTPUT_KEEP_RECENT} max_chars=${POST_COMPACT_TOOL_OUTPUT_MAX_CHARS}`);
           }
 
           const beforeTypes = Array.isArray(parsed.input)

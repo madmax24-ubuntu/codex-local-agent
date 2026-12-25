@@ -12,7 +12,7 @@ const proxy=new Module(filename);
 proxy.filename=filename;
 proxy.paths=Module._nodeModulePaths(path.dirname(filename));
 proxy._compile(source.slice(0,source.lastIndexOf('if (process.argv.includes("--selftest"))'))+
-  "module.exports={shouldAuditDelivery,semanticAudits,completionProof,checkpointProof,team,shareFindings,deliveryScope,trackRequirements,ledgerPolicy,ledgerWait,ledgerDecision,prepareRequest,ledgers,lessonApi,deliveryHash,buildCompactionContinuity,buildCompactionRecoverySummary,stalledWork,captureTurnSuffixes,applySkillWorkflow,skillContext,waitArguments,convertFunctionItem,SseTranslator,taskNotes,normalizeInstructionMessages,ensureGlobalAgentsInstructions,duplicateReviewer,singleAgentLimit,memoryRequestMeta,memoryOutcome,incompleteOutcome}",filename);
+  "module.exports={prunePostCompactionToolOutputs,shouldAuditDelivery,semanticAudits,completionProof,checkpointProof,team,shareFindings,deliveryScope,trackRequirements,ledgerPolicy,ledgerWait,ledgerDecision,prepareRequest,ledgers,lessonApi,deliveryHash,buildCompactionContinuity,buildCompactionRecoverySummary,stalledWork,captureTurnSuffixes,applySkillWorkflow,skillContext,waitArguments,convertFunctionItem,SseTranslator,taskNotes,normalizeInstructionMessages,ensureGlobalAgentsInstructions,duplicateReviewer,singleAgentLimit,memoryRequestMeta,memoryOutcome,incompleteOutcome}",filename);
 const api=proxy.exports;
 const {summaryBudget,progress}=require("../adaptive_agent");
 const {TaskLedger}=require("../task_ledger");
@@ -175,6 +175,27 @@ test("sample acceptance guidance is attached once for a risky production batch",
   const open={type:"message",role:"assistant",content:[{type:"output_text",text:"The requested acceptance criterion remains open."}]};
   const shell=Array.from({length:4},(_,i)=>run("shell"+i,"python tools/export_assets.py "+i,"Exit code: 0\nOutput:\nSaved"));
   assert.match(check([task,open,...shell.flat()],"shell-batch"),note);
+});
+
+test("tool outputs retain the same representation while a compacted thread appends results",()=>{
+  const summary=label=>user("Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:\n"+label);
+  const output=(id,char)=>({type:"function_call_output",call_id:id,output:char.repeat(9000)});
+  const first=[summary("Step two pending"),output("old","A"),output("recent","B")];
+  const extended=[...first,output("next","C"),output("latest","D")];
+  const trim=(input,thread)=>{
+    const body={input:structuredClone(input)};
+    const stats=api.prunePostCompactionToolOutputs(body,1200,2,thread);
+    return {input:body.input,stats};
+  };
+  const initial=trim(first,"one-thread");
+  const appended=trim(extended,"one-thread");
+  assert.equal(appended.stats.reused,2);
+  assert.deepEqual(appended.input.slice(0,first.length),initial.input);
+  assert.equal(trim(extended,"another-thread").stats.reused,0);
+  assert.equal(trim([summary("Step three pending"),...extended.slice(1)],"one-thread").stats.reused,0);
+  const corrected=trim([extended[0],output("old","E"),...extended.slice(2)],"one-thread");
+  assert.equal(corrected.stats.reused,3);
+  assert.match(corrected.input[1].output,/^E+/);
 });
 
 test("one permitted agent is a task budget, not a per-revision allowance",()=>{
